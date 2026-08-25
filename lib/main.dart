@@ -252,6 +252,7 @@ class _PrincipalPageState
   bool _modoCalculadora = false;
   final List<OperacionCalculadora> _operacionesCalculadora = [];
   String _entradaCalculadora = '';
+  bool _resultadoCalculadoraConfirmado = false;
   final ScrollController _historialCalculadoraController =
       ScrollController();
 
@@ -584,12 +585,28 @@ class _PrincipalPageState
   void _presionarTeclaCalculadora(String tecla) {
     setState(() {
       if ('0123456789'.contains(tecla)) {
+        if (_resultadoCalculadoraConfirmado) {
+          _operacionesCalculadora.clear();
+          _entradaCalculadora = '';
+          _resultadoCalculadoraConfirmado = false;
+        }
         _entradaCalculadora += tecla;
       } else if (tecla == ',') {
+        if (_resultadoCalculadoraConfirmado) {
+          _operacionesCalculadora.clear();
+          _entradaCalculadora = '';
+          _resultadoCalculadoraConfirmado = false;
+        }
         if (!_entradaCalculadora.contains(',')) {
           _entradaCalculadora += _entradaCalculadora.isEmpty ? '0,' : ',';
         }
-      } else if (tecla == 'DEL') {
+      } else if (tecla == '%') {
+        if (_entradaCalculadora.isNotEmpty) {
+          _entradaCalculadora = _formatearNumeroOperacion(
+            _numero(_entradaCalculadora) / 100,
+          );
+        }
+      } else if (tecla == 'BORRAR') {
         if (_entradaCalculadora.isNotEmpty) {
           _entradaCalculadora = _entradaCalculadora.substring(
             0,
@@ -600,9 +617,10 @@ class _PrincipalPageState
             _operacionesCalculadora.removeLast().valor,
           );
         }
-      } else if (tecla == 'C') {
+      } else if (tecla == 'LIMPIAR') {
         _entradaCalculadora = '';
         _operacionesCalculadora.clear();
+        _resultadoCalculadoraConfirmado = false;
       } else if ('+-*/'.contains(tecla) && _entradaCalculadora.isNotEmpty) {
         _operacionesCalculadora.add(
           OperacionCalculadora(
@@ -616,6 +634,7 @@ class _PrincipalPageState
           OperacionCalculadora(valor: _numero(_entradaCalculadora)),
         );
         _entradaCalculadora = '';
+        _resultadoCalculadoraConfirmado = true;
       }
     });
 
@@ -709,6 +728,7 @@ class _PrincipalPageState
         adelantoController.clear();
         _operacionesCalculadora.clear();
         _entradaCalculadora = '';
+        _resultadoCalculadoraConfirmado = false;
         _leySeleccionada = null;
         _leyParaRegistro = null;
       });
@@ -1316,44 +1336,14 @@ class _PrincipalPageState
 
   Widget _horizontal() {
     return Padding(
-      padding:
-          const EdgeInsets.all(20),
-
-      child: Row(
-        crossAxisAlignment:
-            CrossAxisAlignment.stretch,
-
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          _selectorVistaPrincipal(),
+          const SizedBox(height: 16),
           Expanded(
-            flex: 13,
-            child:
-                _tablaPanel(),
-          ),
-
-          const SizedBox(
-            width: 18,
-          ),
-
-          Container(
-            width: 2,
-
-            margin:
-                const EdgeInsets.symmetric(
-              vertical: 4,
-            ),
-
-            color:
-                const Color(0xFFD4AF37),
-          ),
-
-          const SizedBox(
-            width: 18,
-          ),
-
-          Expanded(
-            flex: 7,
-            child:
-                _reciboPanel(),
+            child: _modoCalculadora ? _panelCalculadora() : _tablaPanel(),
           ),
         ],
       ),
@@ -1365,31 +1355,70 @@ class _PrincipalPageState
   // ==========================================================
 
   Widget _vertical() {
-    return SingleChildScrollView(
-      padding:
-          const EdgeInsets.all(16),
-
+    return Padding(
+      padding: const EdgeInsets.all(16),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _tablaPanelVertical(),
-
-          const SizedBox(
-            height: 20,
+          _selectorVistaPrincipal(),
+          const SizedBox(height: 16),
+          Expanded(
+            child: _modoCalculadora ? _panelCalculadora() : _tablaPanel(),
           ),
+        ],
+      ),
+    );
+  }
 
-          Container(
-            height: 2,
-            width: double.infinity,
+  /// Una sola vista a la vez evita que la calculadora quede apretada al lado
+  /// de la tabla, tanto en laptop como en tablet vertical.
+  Widget _selectorVistaPrincipal() {
+    return SegmentedButton<bool>(
+      segments: [
+        ButtonSegment(
+          value: false,
+          icon: Icon(Icons.table_chart_outlined),
+          label: Text('TABLA DE VALORACI${String.fromCharCode(0x00D3)}N'),
+        ),
+        ButtonSegment(
+          value: true,
+          icon: Icon(Icons.calculate_outlined),
+          label: Text('CALCULADORA'),
+        ),
+      ],
+      selected: {_modoCalculadora},
+      onSelectionChanged: (seleccion) {
+        setState(() => _modoCalculadora = seleccion.first);
+      },
+      style: ButtonStyle(
+        minimumSize: const WidgetStatePropertyAll(Size.fromHeight(52)),
+        textStyle: const WidgetStatePropertyAll(
+          TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        ),
+        foregroundColor: const WidgetStatePropertyAll(Color(0xFFD4AF37)),
+        backgroundColor: WidgetStateProperty.resolveWith((estados) =>
+            estados.contains(WidgetState.selected)
+                ? const Color(0xFF38291F)
+                : const Color(0xFF15100D)),
+        side: const WidgetStatePropertyAll(
+          BorderSide(color: Color(0xFFD4AF37)),
+        ),
+      ),
+    );
+  }
 
-            color:
-                const Color(0xFFD4AF37),
-          ),
-
-          const SizedBox(
-            height: 20,
-          ),
-
-          _reciboPanelVertical(),
+  Widget _panelCalculadora() {
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF15100D),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFD4AF37), width: 1.5),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _tituloPanel('CALCULADORA DE PAGO'),
+          Expanded(child: _contenidoCalculadora(expandirHistorial: true)),
         ],
       ),
     );
@@ -1615,7 +1644,7 @@ class _PrincipalPageState
 
   Widget _botonImprimirTabla() {
     return SizedBox(
-      height: 54,
+      height: 52,
       child: ElevatedButton.icon(
         onPressed: _imprimirTabla,
         icon: const Icon(Icons.print, size: 24),
@@ -1628,9 +1657,12 @@ class _PrincipalPageState
           ),
         ),
         style: ElevatedButton.styleFrom(
-          backgroundColor: const Color(0xFF38291F),
-          foregroundColor: Colors.white,
+          backgroundColor: const Color(0xFFD4AF37),
+          foregroundColor: Colors.black,
           padding: EdgeInsets.zero,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+          ),
         ),
       ),
     );
@@ -1725,7 +1757,7 @@ class _PrincipalPageState
     return SizedBox(
       height: 54,
 
-      child: ElevatedButton.icon(
+      child: OutlinedButton.icon(
         onPressed:
             _actualizando
                 ? null
@@ -1743,7 +1775,7 @@ class _PrincipalPageState
                   valueColor:
                       AlwaysStoppedAnimation<
                           Color>(
-                    Colors.black,
+                    const Color(0xFF67B7D1),
                   ),
                 ),
               )
@@ -1773,26 +1805,12 @@ class _PrincipalPageState
         ),
 
         style:
-            ElevatedButton.styleFrom(
-          backgroundColor:
-              _valoresActualizados
-                  ? const Color(
-                      0xFFB8A06A,
-                    )
-                  : const Color(
-                      0xFFD4AF37,
-                    ),
-
-          disabledBackgroundColor:
-              const Color(
-            0xFFB8A06A,
+            OutlinedButton.styleFrom(
+          foregroundColor: const Color(0xFF67B7D1),
+          side: const BorderSide(
+            color: Color(0xFF67B7D1),
+            width: 1.5,
           ),
-
-          foregroundColor:
-              Colors.black,
-
-          disabledForegroundColor:
-              Colors.black,
 
           shape:
               RoundedRectangleBorder(
@@ -2839,23 +2857,18 @@ class _PrincipalPageState
   Widget _contenidoCalculadora({
     required bool expandirHistorial,
   }) {
-    final historial = _historialCalculadora();
-
     return Padding(
       padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _selectorModo(),
-          const SizedBox(height: 10),
-          if (expandirHistorial)
-            Expanded(child: historial)
-          else
-            SizedBox(height: 220, child: historial),
-          const SizedBox(height: 8),
-          _tecladoCalculadora(),
-          const SizedBox(height: 10),
-          _totalCalculadoraWidget(),
+          _pantallaCalculadora(),
+          const SizedBox(height: 12),
+          Expanded(child: _tecladoCalculadora()),
+          if (_resultadoCalculadoraConfirmado) ...[
+            const SizedBox(height: 12),
+            _totalCalculadoraWidget(),
+          ],
           const SizedBox(height: 10),
           Row(
             children: [
@@ -2863,6 +2876,103 @@ class _PrincipalPageState
               const SizedBox(width: 8),
               Expanded(child: _botonImprimir()),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  String get _expresionCalculadora {
+    final partes = <String>[];
+    for (final operacion in _operacionesCalculadora) {
+      partes.add(_formatearNumeroOperacion(operacion.valor));
+      if (operacion.operador != null) {
+        partes.add(
+          operacion.operador == '*' ? String.fromCharCode(0x00D7) : operacion.operador!,
+        );
+      }
+    }
+    if (_entradaCalculadora.isNotEmpty) partes.add(_entradaCalculadora);
+    return partes.join(' ');
+  }
+
+  Widget _pantallaCalculadora() {
+    final expresion = _expresionCalculadora;
+    final valorPantalla = _resultadoCalculadoraConfirmado
+        ? _formatearBolivianos(_totalCalculadora)
+        : (expresion.isEmpty ? '0' : expresion);
+
+    return Container(
+      constraints: const BoxConstraints(minHeight: 112),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF090706),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFD4AF37), width: 1.5),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            expresion.isEmpty ? 'LISTA PARA CALCULAR' : expresion,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Colors.white54, fontSize: 20),
+          ),
+          const SizedBox(height: 6),
+          _resultadoCalculadoraConfirmado
+              ? _montoCalculadora(
+                  valorPantalla,
+                  fontSize: 38,
+                  color: const Color(0xFFFFD700),
+                )
+              : Text(
+                  valorPantalla,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(
+                    color: Color(0xFFFFD700),
+                    fontSize: 38,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+        ],
+      ),
+    );
+  }
+
+  Widget _montoCalculadora(
+    String monto, {
+    required double fontSize,
+    required Color color,
+  }) {
+    final partes = monto.split(',');
+    final entero = partes.first;
+    final decimal = partes.length > 1 ? ',${partes.sublist(1).join(',')}' : '';
+
+    return RichText(
+      textAlign: TextAlign.right,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      text: TextSpan(
+        children: [
+          TextSpan(
+            text: entero,
+            style: TextStyle(
+              color: color,
+              fontSize: fontSize,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          TextSpan(
+            text: decimal,
+            style: TextStyle(
+              color: color,
+              fontSize: fontSize * .8,
+              fontWeight: FontWeight.w700,
+            ),
           ),
         ],
       ),
@@ -2923,36 +3033,44 @@ class _PrincipalPageState
       ['7', '8', '9', '/'],
       ['4', '5', '6', '*'],
       ['1', '2', '3', '-'],
-      ['C', '0', ',', '+'],
-      ['DEL', '='],
+      ['%', '0', ',', '+'],
+      ['LIMPIAR', 'BORRAR', '='],
     ];
 
-    return Column(
+    return LayoutBuilder(
+      builder: (context, constraints) => Column(
       children: teclas.map((fila) {
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 5),
+        return Expanded(
+          child: Padding(
+          padding: const EdgeInsets.all(3),
           child: Row(
             children: fila.map((tecla) {
               final esIgual = tecla == '=';
+              final esAccion = tecla == 'LIMPIAR' || tecla == 'BORRAR';
+              final esOperacion = '/%*+-'.contains(tecla);
               return Expanded(
                 flex: esIgual ? 3 : 1,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 2),
                   child: SizedBox(
-                    height: 42,
+                    height: double.infinity,
                     child: ElevatedButton(
                       onPressed: () => _presionarTeclaCalculadora(tecla),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: esIgual
                             ? const Color(0xFFD4AF37)
-                            : const Color(0xFF38291F),
+                            : esAccion
+                                ? const Color(0xFF6A3028)
+                                : esOperacion
+                                    ? const Color(0xFF24516A)
+                                    : const Color(0xFF38291F),
                         foregroundColor: esIgual ? Colors.black : Colors.white,
                         padding: EdgeInsets.zero,
                       ),
-                      child: Text(tecla, /*
+                      child: Text(tecla == '*' ? String.fromCharCode(0x00D7) : tecla, /*
                         tecla == '*' ? 'Ã—' : tecla == '/' ? 'Ã·' : tecla,
-                        */ style: const TextStyle(
-                          fontSize: 22,
+                        */ style: TextStyle(
+                          fontSize: esAccion ? 17 : 28,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
@@ -2962,8 +3080,10 @@ class _PrincipalPageState
               );
             }).toList(),
           ),
+          ),
         );
       }).toList(),
+      ),
     );
   }
 
@@ -2975,14 +3095,23 @@ class _PrincipalPageState
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: const Color(0xFFD4AF37)),
       ),
-      child: Text(
-        '= ${_formatearBolivianos(_totalCalculadora)} Bs.',
-        textAlign: TextAlign.right,
-        style: const TextStyle(
-          color: Color(0xFFD4AF37),
-          fontSize: 24,
-          fontWeight: FontWeight.bold,
-        ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          const Text(
+            'TOTAL A PAGAR',
+            style: TextStyle(
+              color: Color(0xFFD4AF37),
+              fontSize: 22,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          _montoCalculadora(
+            '${_formatearBolivianos(_totalCalculadora)} Bs.',
+            fontSize: 26,
+            color: const Color(0xFFD4AF37),
+          ),
+        ],
       ),
     );
   }
@@ -3436,18 +3565,16 @@ class _PrincipalPageState
 // ============================================================
 
 Future<void> _imprimirRecibo() async {
-  final imprimirCalculadora = _modoCalculadora;
+  const imprimirCalculadora = true;
   final lineasCalculadora = _lineasCalculadora;
 
-  if (imprimirCalculadora
-      ? lineasCalculadora.isEmpty
-      : _operaciones.isEmpty) {
+  if (!_resultadoCalculadoraConfirmado || lineasCalculadora.isEmpty) {
     if (!mounted) return;
 
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         content: Text(
-          'No hay operaciones para imprimir.',
+          'Complete la operaciÃ³n y pulse = antes de imprimir.',
           style: TextStyle(
             fontSize: 20,
           ),
