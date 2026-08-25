@@ -1,4 +1,5 @@
 # valoracion_oro_windows
+<<<<<<< HEAD
 
 A new Flutter project.
 
@@ -15,3 +16,6 @@ A few resources to get you started if this is your first Flutter project:
 For help getting started with Flutter development, view the
 [online documentation](https://docs.flutter.dev/), which offers tutorials,
 samples, guidance on mobile development, and a full API reference.
+=======
+Just a personal project
+>>>>>>> e39afedd57522b0586d606bd374eea4921e89e3e
