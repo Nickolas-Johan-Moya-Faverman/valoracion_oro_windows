@@ -3,6 +3,20 @@
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include <flutter/standard_method_codec.h>
+
+namespace {
+
+// Cierra solo la ventana del teclado táctil de Windows (TabTip).
+void HideWindowsTouchKeyboard() {
+  // Cierra la ventana que Windows expone para el teclado táctil.
+  HWND const keyboard_window = FindWindow(L"IPTip_Main_Window", nullptr);
+  if (keyboard_window != nullptr) {
+    SendMessage(keyboard_window, WM_SYSCOMMAND, SC_CLOSE, 0);
+  }
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -26,6 +40,23 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+
+  touch_keyboard_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "valoracion_oro_windows/touch_keyboard",
+          &flutter::StandardMethodCodec::GetInstance());
+  touch_keyboard_channel_->SetMethodCallHandler(
+      [](const flutter::MethodCall<flutter::EncodableValue>& call,
+         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+             result) {
+        if (call.method_name() == "hide") {
+          HideWindowsTouchKeyboard();
+          result->Success();
+          return;
+        }
+        result->NotImplemented();
+      });
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();

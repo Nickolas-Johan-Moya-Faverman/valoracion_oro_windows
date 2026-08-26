@@ -1,11 +1,15 @@
 import 'dart:math';
 import 'dart:typed_data';
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:directprint/directprint.dart';
 import 'package:window_manager/window_manager.dart';
+import 'package:http/http.dart' as http;
+
+import 'gold_api_key.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -13,7 +17,7 @@ Future<void> main() async {
   await windowManager.ensureInitialized();
 
   const WindowOptions windowOptions = WindowOptions(
-    backgroundColor: Colors.black,
+    backgroundColor: Color(0xFF0D0A08),
     skipTaskbar: false,
     title: 'Valoración de Oro',
     titleBarStyle: TitleBarStyle.hidden,
@@ -22,15 +26,11 @@ Future<void> main() async {
   windowManager.waitUntilReadyToShow(
     windowOptions,
     () async {
+      // No usamos pantalla completa: al maximizar, Windows 11 mantiene visible
+      // su barra de tareas.
+      await windowManager.setFullScreen(false);
       await windowManager.show();
-      await windowManager.focus();
-
-      // ======================================================
-      // PANTALLA COMPLETA REAL
-      // ======================================================
-
-      await windowManager.setFullScreen(true);
-
+      await windowManager.maximize();
       await windowManager.focus();
     },
   );
@@ -43,7 +43,12 @@ Future<void> main() async {
 // ============================================================
 
 class ValoracionOroApp extends StatelessWidget {
-  const ValoracionOroApp({super.key});
+  const ValoracionOroApp({
+    super.key,
+    this.mobile = false,
+  });
+
+  final bool mobile;
 
   @override
   Widget build(BuildContext context) {
@@ -60,7 +65,18 @@ class ValoracionOroApp extends StatelessWidget {
           brightness: Brightness.dark,
         ),
       ),
-      home: const SplashPage(),
+      builder: (context, child) {
+        if (!mobile || child == null) {
+          return child ?? const SizedBox.shrink();
+        }
+        return MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: const TextScaler.linear(0.84),
+          ),
+          child: child,
+        );
+      },
+      home: SplashPage(mobile: mobile),
     );
   }
 }
@@ -70,7 +86,12 @@ class ValoracionOroApp extends StatelessWidget {
 // ============================================================
 
 class SplashPage extends StatefulWidget {
-  const SplashPage({super.key});
+  const SplashPage({
+    super.key,
+    this.mobile = false,
+  });
+
+  final bool mobile;
 
   @override
   State<SplashPage> createState() =>
@@ -105,7 +126,7 @@ class _SplashPageState
               animation,
               secondaryAnimation,
             ) {
-              return const PrincipalPage();
+              return PrincipalPage(mobile: widget.mobile);
             },
             transitionDuration:
                 const Duration(milliseconds: 500),
@@ -201,7 +222,12 @@ class OperacionCalculadora {
 // ============================================================
 
 class PrincipalPage extends StatefulWidget {
-  const PrincipalPage({super.key});
+  const PrincipalPage({
+    super.key,
+    this.mobile = false,
+  });
+
+  final bool mobile;
 
   @override
   State<PrincipalPage> createState() =>
@@ -210,6 +236,18 @@ class PrincipalPage extends StatefulWidget {
 
 class _PrincipalPageState
     extends State<PrincipalPage> {
+
+  static const MethodChannel _tecladoTactilWindows = MethodChannel(
+    'valoracion_oro_windows/touch_keyboard',
+  );
+
+  // Se pasa al compilar con --dart-define=GOLD_API_KEY=... y nunca se guarda
+  // en el código fuente. Para una versión comercial, la llamada debe pasar
+  // por un servidor propio para que la clave no pueda extraerse del ejecutable.
+  static const String _goldApiKey = String.fromEnvironment(
+    'GOLD_API_KEY',
+    defaultValue: goldApiKey,
+  );
 
   // ==========================================================
   // IMPRESORA
@@ -255,6 +293,9 @@ class _PrincipalPageState
   bool _resultadoCalculadoraConfirmado = false;
   final ScrollController _historialCalculadoraController =
       ScrollController();
+  final FocusNode _focoCalculadora = FocusNode(
+    debugLabel: 'calculadora_sin_entrada_de_texto',
+  );
 
   // ==========================================================
   // CONTROLADOR PARA ADELANTO
@@ -346,6 +387,10 @@ class _PrincipalPageState
 
   double _cotizacionAplicada = 0;
   double _tipoCambioAplicado = 0;
+  double? _cotizacionBid;
+  double? _cotizacionAsk;
+  DateTime? _fechaCotizacion;
+  bool _consultandoGuiaOro = true;
 
   // ==========================================================
   // ESTADO DE ACTUALIZACIÓN
@@ -383,6 +428,16 @@ class _PrincipalPageState
     (index) => (99 - index).toDouble(),
   );
 
+  @override
+  void initState() {
+    super.initState();
+    // Una consulta al abrir la aplicación conserva la guía actualizada sin
+    // agotar las 100 consultas mensuales del plan gratuito.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _actualizarGuiaOro();
+    });
+  }
+
   // ==========================================================
   // DISPOSE
   // ==========================================================
@@ -397,6 +452,7 @@ class _PrincipalPageState
     _celdaTablaController.dispose();
     _historialCalculadoraController.dispose();
     _operacionesController.dispose();
+    _focoCalculadora.dispose();
 
     super.dispose();
   }
@@ -572,6 +628,36 @@ class _PrincipalPageState
     });
   }
 
+  /// La calculadora usa botones propios. En Windows 11 se cierra también el
+  /// panel táctil para que no cubra sus teclas después de usar un TextField.
+  void _ocultarTecladoTactil() {
+    // Unfocus por sí solo deja el editor anterior activo durante un frame; al
+    // enfocarnos en este contenedor no editable Windows no vuelve a abrir
+    // TabTip después del clic de la calculadora.
+    if (_modoCalculadora && _focoCalculadora.canRequestFocus) {
+      _focoCalculadora.requestFocus();
+    } else {
+      FocusManager.instance.primaryFocus?.unfocus(
+        disposition: UnfocusDisposition.scope,
+      );
+    }
+    SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+    if (Platform.isWindows) {
+      // Flutter libera el foco, pero Windows puede dejar visible TabTip.
+      _tecladoTactilWindows.invokeMethod<void>('hide');
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _tecladoTactilWindows.invokeMethod<void>('hide');
+        }
+      });
+      Future<void>.delayed(const Duration(milliseconds: 250), () {
+        if (mounted) {
+          _tecladoTactilWindows.invokeMethod<void>('hide');
+        }
+      });
+    }
+  }
+
   // ==========================================================
   // ELIMINAR OPERACIÓN
   // ==========================================================
@@ -583,6 +669,7 @@ class _PrincipalPageState
   }
 
   void _presionarTeclaCalculadora(String tecla) {
+    _ocultarTecladoTactil();
     setState(() {
       if ('0123456789'.contains(tecla)) {
         if (_resultadoCalculadoraConfirmado) {
@@ -602,8 +689,17 @@ class _PrincipalPageState
         }
       } else if (tecla == '%') {
         if (_entradaCalculadora.isNotEmpty) {
+          final operadorAnterior = _operacionesCalculadora.isEmpty
+              ? null
+              : _operacionesCalculadora.last.operador;
+          // En sumas y restas, el porcentaje se calcula sobre el acumulado:
+          // 5 + 3 % pasa a ser 5 + 0,15. Para multiplicar o dividir se usa
+          // el valor decimal habitual (3 % = 0,03).
+          final base = operadorAnterior == '+' || operadorAnterior == '-'
+              ? _totalCalculadora
+              : 1.0;
           _entradaCalculadora = _formatearNumeroOperacion(
-            _numero(_entradaCalculadora) / 100,
+            base * _numero(_entradaCalculadora) / 100,
           );
         }
       } else if (tecla == 'BORRAR') {
@@ -621,14 +717,25 @@ class _PrincipalPageState
         _entradaCalculadora = '';
         _operacionesCalculadora.clear();
         _resultadoCalculadoraConfirmado = false;
-      } else if ('+-*/'.contains(tecla) && _entradaCalculadora.isNotEmpty) {
-        _operacionesCalculadora.add(
-          OperacionCalculadora(
-            valor: _numero(_entradaCalculadora),
-            operador: tecla,
-          ),
-        );
-        _entradaCalculadora = '';
+      } else if ('+-*/'.contains(tecla)) {
+        if (_resultadoCalculadoraConfirmado) {
+          // Tras '=', el resultado se convierte en el primer valor de la
+          // siguiente cuenta: 6 + 6 =, + 5 = da 17.
+          final resultado = _totalCalculadora;
+          _operacionesCalculadora
+            ..clear()
+            ..add(OperacionCalculadora(valor: resultado, operador: tecla));
+          _entradaCalculadora = '';
+          _resultadoCalculadoraConfirmado = false;
+        } else if (_entradaCalculadora.isNotEmpty) {
+          _operacionesCalculadora.add(
+            OperacionCalculadora(
+              valor: _numero(_entradaCalculadora),
+              operador: tecla,
+            ),
+          );
+          _entradaCalculadora = '';
+        }
       } else if (tecla == '=' && _entradaCalculadora.isNotEmpty) {
         _operacionesCalculadora.add(
           OperacionCalculadora(valor: _numero(_entradaCalculadora)),
@@ -654,6 +761,7 @@ class _PrincipalPageState
   // ==========================================================
 
   Future<void> _nuevaCuenta() async {
+    _ocultarTecladoTactil();
     if (_operaciones.isEmpty &&
         _operacionesCalculadora.isEmpty &&
         _entradaCalculadora.isEmpty) {
@@ -789,7 +897,54 @@ class _PrincipalPageState
   // ACTUALIZAR VALORES
   // ==========================================================
 
+  Future<({double bid, double ask})> _obtenerCotizacionGoldApi() async {
+    final respuesta = await http
+        .get(
+          Uri.parse(
+            'https://www.goldapi.io/api/price/XAU/USD?'
+            'melt_price=true&currency_info=true&purity=false',
+          ),
+          headers: {'x-access-token': _goldApiKey},
+        )
+        .timeout(const Duration(seconds: 12));
+
+    if (respuesta.statusCode != 200) {
+      throw Exception('GoldAPI respondió ${respuesta.statusCode}.');
+    }
+
+    final datos = jsonDecode(respuesta.body) as Map<String, dynamic>;
+    final bid = (datos['bid'] as num?)?.toDouble();
+    final ask = (datos['ask'] as num?)?.toDouble();
+    if (bid == null || ask == null || bid <= 0 || ask <= 0) {
+      throw Exception('GoldAPI no devolvió BID y ASK válidos.');
+    }
+
+    return (bid: bid, ask: ask);
+  }
+
+  /// Actualiza únicamente el texto de referencia BID/ASK. No modifica los
+  /// campos de la tabla ni los valores que se usan en sus cálculos.
+  Future<void> _actualizarGuiaOro() async {
+    if (_goldApiKey.isEmpty) return;
+
+    try {
+      final cotizacion = await _obtenerCotizacionGoldApi();
+      if (!mounted) return;
+      setState(() {
+        _cotizacionBid = cotizacion.bid;
+        _cotizacionAsk = cotizacion.ask;
+        _fechaCotizacion = DateTime.now();
+        _consultandoGuiaOro = false;
+      });
+    } catch (_) {
+      // La guía es informativa; un fallo de red no debe impedir usar la app.
+      if (!mounted) return;
+      setState(() => _consultandoGuiaOro = false);
+    }
+  }
+
   Future<void> _actualizarValores() async {
+    _ocultarTecladoTactil();
     final cotizacion =
         _numero(
       cotizacionController.text,
@@ -960,7 +1115,11 @@ class _PrincipalPageState
     );
 
     if (confirmar == true) {
-      await windowManager.close();
+      if (Platform.isAndroid || Platform.isIOS) {
+        SystemNavigator.pop();
+      } else {
+        await windowManager.close();
+      }
     }
   }
 
@@ -1223,15 +1382,15 @@ class _PrincipalPageState
           backgroundColor:
               const Color(0xFF120E0B),
 
-          title: const Padding(
+          title: Padding(
             padding: EdgeInsets.only(top: 9),
             child: Text(
-              'VALORACIÓN DE ORO',
+              widget.mobile ? 'SCORPGOLD' : 'VALORACIÓN DE ORO',
 
               style: TextStyle(
                 color: Color(0xFFD4AF37),
                 fontWeight: FontWeight.bold,
-                fontSize: 28,
+                fontSize: widget.mobile ? 24 : 28,
               ),
             ),
           ),
@@ -1261,44 +1420,61 @@ class _PrincipalPageState
 
               itemBuilder:
                   (context) {
+                bool salirConHover = false;
                 return [
-                  const PopupMenuItem<
-                      String>(
+                  PopupMenuItem<String>(
                     value: 'salir',
-
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons
-                              .power_settings_new,
-
-                          color:
-                              Color(
-                            0xFFD4AF37,
+                    padding: EdgeInsets.zero,
+                    height: 58,
+                    child: StatefulBuilder(
+                      builder: (context, actualizarMenu) {
+                        return SizedBox(
+                          width: double.infinity,
+                          height: 58,
+                          child: MouseRegion(
+                            onEnter: (_) => actualizarMenu(
+                              () => salirConHover = true,
+                            ),
+                            onExit: (_) => actualizarMenu(
+                              () => salirConHover = false,
+                            ),
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 140),
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              decoration: BoxDecoration(
+                                color: salirConHover
+                                    ? const Color(0xFF7A3A33)
+                                    : const Color(0xFF6A3028),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: salirConHover
+                                      ? const Color(0xFFE1B757)
+                                      : const Color(0xFF8E5B50),
+                                ),
+                              ),
+                              child: const Row(
+                                children: [
+                                  Icon(
+                                    Icons.power_settings_new,
+                                    color: Color(0xFFE1B757),
+                                    size: 26,
+                                  ),
+                                  SizedBox(width: 12),
+                                  Text(
+                                    'SALIR',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 20,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
-
-                          size: 26,
-                        ),
-
-                        SizedBox(
-                          width: 12,
-                        ),
-
-                        Text(
-                          'SALIR',
-
-                          style:
-                              TextStyle(
-                            color:
-                                Colors.white,
-
-                            fontWeight:
-                                FontWeight.bold,
-
-                            fontSize: 20,
-                          ),
-                        ),
-                      ],
+                        );
+                      },
                     ),
                   ),
                 ];
@@ -1316,6 +1492,10 @@ class _PrincipalPageState
                 context,
                 constraints,
               ) {
+                if (widget.mobile) {
+                  return _vertical();
+                }
+
                 if (constraints.maxWidth >=
                     900) {
                   return _horizontal();
@@ -1343,7 +1523,9 @@ class _PrincipalPageState
           _selectorVistaPrincipal(),
           const SizedBox(height: 16),
           Expanded(
-            child: _modoCalculadora ? _panelCalculadora() : _tablaPanel(),
+            child: _modoCalculadora
+                ? _panelCalculadora()
+                : (widget.mobile ? _tablaPanelVertical() : _tablaPanel()),
           ),
         ],
       ),
@@ -1355,6 +1537,28 @@ class _PrincipalPageState
   // ==========================================================
 
   Widget _vertical() {
+    // En Android el teclado reduce el alto disponible.  El scroll debe estar
+    // por fuera de la tabla para poder apartar también los campos de entrada.
+    if (widget.mobile) {
+      return SingleChildScrollView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _selectorVistaPrincipal(),
+            const SizedBox(height: 16),
+            SizedBox(
+              height: _modoCalculadora ? 690 : 680,
+              child: _modoCalculadora
+                  ? _panelCalculadora()
+                  : _tablaPanelVertical(),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Padding(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -1363,7 +1567,9 @@ class _PrincipalPageState
           _selectorVistaPrincipal(),
           const SizedBox(height: 16),
           Expanded(
-            child: _modoCalculadora ? _panelCalculadora() : _tablaPanel(),
+            child: _modoCalculadora
+                ? _panelCalculadora()
+                : (widget.mobile ? _tablaPanelVertical() : _tablaPanel()),
           ),
         ],
       ),
@@ -1388,12 +1594,36 @@ class _PrincipalPageState
       ],
       selected: {_modoCalculadora},
       onSelectionChanged: (seleccion) {
-        setState(() => _modoCalculadora = seleccion.first);
+        // Evita que un TextField de la tabla conserve el foco y active el
+        // teclado táctil de Windows al pasar a la calculadora.
+        _ocultarTecladoTactil();
+        setState(() {
+          // Desmonta inmediatamente cualquier editor de celda de la tabla.
+          _filaEditando = null;
+          _columnaEditando = null;
+          _modoCalculadora = seleccion.first;
+        });
+        if (seleccion.first) {
+          // Windows puede procesar la pérdida de foco después del cambio de
+          // pestaña; se vuelve a ocultar entonces el panel táctil.
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _modoCalculadora) {
+              // Mueve el foco a un control no editable de la calculadora.
+              _focoCalculadora.requestFocus();
+              _ocultarTecladoTactil();
+            }
+          });
+        }
       },
       style: ButtonStyle(
-        minimumSize: const WidgetStatePropertyAll(Size.fromHeight(52)),
-        textStyle: const WidgetStatePropertyAll(
-          TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        minimumSize: WidgetStatePropertyAll(
+          Size.fromHeight(widget.mobile ? 52 : 68),
+        ),
+        textStyle: WidgetStatePropertyAll(
+          TextStyle(
+            fontSize: widget.mobile ? 13 : 16,
+            fontWeight: FontWeight.bold,
+          ),
         ),
         foregroundColor: const WidgetStatePropertyAll(Color(0xFFD4AF37)),
         backgroundColor: WidgetStateProperty.resolveWith((estados) =>
@@ -1408,18 +1638,21 @@ class _PrincipalPageState
   }
 
   Widget _panelCalculadora() {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF15100D),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFD4AF37), width: 1.5),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _tituloPanel('CALCULADORA DE PAGO'),
-          Expanded(child: _contenidoCalculadora(expandirHistorial: true)),
-        ],
+    return Focus(
+      focusNode: _focoCalculadora,
+      child: Container(
+        decoration: BoxDecoration(
+          color: const Color(0xFF15100D),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: const Color(0xFFD4AF37), width: 1.5),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _tituloPanel('CALCULADORA DE PAGO'),
+            Expanded(child: _contenidoCalculadora(expandirHistorial: true)),
+          ],
+        ),
       ),
     );
   }
@@ -1529,11 +1762,11 @@ class _PrincipalPageState
         14,
       ),
 
-      child: Row(
-        crossAxisAlignment:
-            CrossAxisAlignment.end,
-
+      child: Column(
         children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
           Expanded(
             flex: 4,
 
@@ -1577,6 +1810,9 @@ class _PrincipalPageState
             flex: 3,
             child: _botonImprimirTabla(),
           ),
+            ],
+          ),
+          _estadoCotizacionOro(),
         ],
       ),
     );
@@ -1622,6 +1858,8 @@ class _PrincipalPageState
             ],
           ),
 
+          _estadoCotizacionOro(),
+
           const SizedBox(
             height: 14,
           ),
@@ -1629,11 +1867,51 @@ class _PrincipalPageState
           Row(
             children: [
               Expanded(child: _botonActualizar()),
-              const SizedBox(width: 10),
-              Expanded(child: _botonImprimirTabla()),
+              if (!widget.mobile) ...[
+                const SizedBox(width: 10),
+                Expanded(child: _botonImprimirTabla()),
+              ],
             ],
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _estadoCotizacionOro() {
+    if (_cotizacionBid == null || _cotizacionAsk == null) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 9),
+        child: Text(
+          _consultandoGuiaOro
+              ? 'GUÍA REFERENCIAL XAU/USD · actualizando cotización…'
+              : 'GUÍA REFERENCIAL XAU/USD · cotización no disponible',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            color: Color(0xFFE1B757),
+            fontWeight: FontWeight.w600,
+            fontSize: 14,
+          ),
+        ),
+      );
+    }
+
+    final fecha = _fechaCotizacion;
+    final hora = fecha == null
+        ? ''
+        : ' · ${fecha.hour.toString().padLeft(2, '0')}:${fecha.minute.toString().padLeft(2, '0')}';
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 9),
+      child: Text(
+        'COTIZACIÓN ONZA · GoldAPI XAU/USD  •  BID: ${_cotizacionBid!.toStringAsFixed(2)}  ·  '
+        'ASK: ${_cotizacionAsk!.toStringAsFixed(2)}$hora',
+        textAlign: TextAlign.center,
+        style: const TextStyle(
+          color: Color(0xFFE1B757),
+          fontWeight: FontWeight.w600,
+          fontSize: 20,
+        ),
       ),
     );
   }
@@ -1683,30 +1961,53 @@ class _PrincipalPageState
 
     final datos = <int>[0x1B, 0x40];
 
-    void texto(String contenido, {bool negrita = false}) {
-      // Doble alto: agranda la letra sin reducir las 48 columnas que se usan
-      // para mantener la cabecera alineada con los valores.
-      datos.addAll([0x1B, 0x21, 0x10]);
+    void texto(
+      String contenido, {
+      bool negrita = false,
+      bool grande = false,
+      int alineacion = 0,
+    }) {
+      datos.addAll([0x1B, 0x21, grande ? 0x10 : 0x00]);
       datos.addAll([0x1B, 0x45, negrita ? 0x01 : 0x00]);
+      datos.addAll([0x1B, 0x61, alineacion]);
       datos.addAll(contenido.codeUnits);
       datos.add(0x0A);
     }
 
     String fila(String ley, String precio, String pepa) {
-      return '|${ley.padRight(6)}|${precio.padLeft(17)}|${pepa.padLeft(15)}|';
+      return '|${ley.padRight(5)}|${precio.padLeft(17)}|${pepa.padLeft(15)}|';
     }
 
-    const separadorCeldas = '+------+-----------------+---------------+';
-    const separadorCabecera = '==========================================';
+    const separadorCeldas = '+-----+-----------------+---------------+';
 
-    // La cabecera usa exactamente los mismos anchos que cada fila. Se deja
-    // "PEPA" como nombre corto para que su borde derecho coincida con el
-    // valor de la columna, incluso con la fuente grande.
+    final ahora = DateTime.now();
+    final fechaHora =
+        '${ahora.day.toString().padLeft(2, '0')}/${ahora.month.toString().padLeft(2, '0')}/${ahora.year} '
+        '${ahora.hour.toString().padLeft(2, '0')}:${ahora.minute.toString().padLeft(2, '0')}';
+
+    texto(
+      'VALORACION DE ORO',
+      negrita: true,
+      grande: true,
+      alineacion: 1,
+    );
+    texto('FECHA: $fechaHora', alineacion: 2);
+    texto('REFERENCIAS DE VALORACIÓN', negrita: true, alineacion: 1);
+    texto('PRECIO INTERNACIONAL DEL ORO');
+    texto(
+      'USD ${_formatearNumeroOperacion(_numero(cotizacionController.text))} POR ONZA TROY',
+    );
+    texto('TIPO DE CAMBIO APLICADO');
+    texto(
+      'Bs. ${_formatearNumeroOperacion(_numero(tipoCambioController.text))} POR USD',
+    );
+    texto('------------------------------------------');
+
     texto(
       fila('LEY', 'PRECIO BASE', 'PEPA'),
       negrita: true,
     );
-    texto(separadorCabecera, negrita: true);
+    texto(separadorCeldas, negrita: true);
 
     for (int index = 0; index < leyes.length; index++) {
       final ley = leyes[index];
@@ -1806,9 +2107,9 @@ class _PrincipalPageState
 
         style:
             OutlinedButton.styleFrom(
-          foregroundColor: const Color(0xFF67B7D1),
+          foregroundColor: const Color(0xFFD4AF37),
           side: const BorderSide(
-            color: Color(0xFF67B7D1),
+            color: Color(0xFFD4AF37),
             width: 1.5,
           ),
 
@@ -2507,14 +2808,15 @@ class _PrincipalPageState
                     _botonNuevaCuenta(),
               ),
 
-              const SizedBox(
-                width: 8,
-              ),
-
-              Expanded(
-                child:
-                    _botonImprimir(),
-              ),
+              if (!widget.mobile) ...[
+                const SizedBox(
+                  width: 8,
+                ),
+                Expanded(
+                  child:
+                      _botonImprimir(),
+                ),
+              ],
             ],
           ),
         ],
@@ -2825,19 +3127,10 @@ class _PrincipalPageState
     return SizedBox(
       height: 44,
       child: OutlinedButton.icon(
-        onPressed: () {
-          setState(() {
-            _modoCalculadora = !_modoCalculadora;
-          });
-        },
-        icon: Icon(
-          _modoCalculadora ? Icons.receipt_long : Icons.calculate,
-          size: 21,
-        ),
-        label: Text(
-          _modoCalculadora
-              ? 'IR A VERSION NORMAL'
-              : 'IR A VERSION CALCULADORA',
+        onPressed: null,
+        icon: const Icon(Icons.calculate, size: 21),
+        label: const Text(
+          'CALCULADORA ACTIVA',
           style: const TextStyle(
             fontSize: 15,
             fontWeight: FontWeight.bold,
@@ -2873,8 +3166,10 @@ class _PrincipalPageState
           Row(
             children: [
               Expanded(child: _botonNuevaCuenta()),
-              const SizedBox(width: 8),
-              Expanded(child: _botonImprimir()),
+              if (!widget.mobile) ...[
+                const SizedBox(width: 8),
+                Expanded(child: _botonImprimir()),
+              ],
             ],
           ),
         ],
@@ -2903,12 +3198,12 @@ class _PrincipalPageState
         : (expresion.isEmpty ? '0' : expresion);
 
     return Container(
-      constraints: const BoxConstraints(minHeight: 112),
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+      constraints: const BoxConstraints(minHeight: 124),
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
       decoration: BoxDecoration(
-        color: const Color(0xFF090706),
+        color: const Color(0xFF17191D),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFD4AF37), width: 1.5),
+        border: Border.all(color: const Color(0xFF8E7745), width: 1.5),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.end,
@@ -2918,14 +3213,18 @@ class _PrincipalPageState
             expresion.isEmpty ? 'LISTA PARA CALCULAR' : expresion,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Colors.white54, fontSize: 20),
+            style: const TextStyle(
+              color: Color(0xFFB7BBC2),
+              fontSize: 21,
+              fontWeight: FontWeight.w500,
+            ),
           ),
           const SizedBox(height: 6),
           _resultadoCalculadoraConfirmado
               ? _montoCalculadora(
                   valorPantalla,
-                  fontSize: 38,
-                  color: const Color(0xFFFFD700),
+                  fontSize: 44,
+                  color: const Color(0xFFF0DCA6),
                 )
               : Text(
                   valorPantalla,
@@ -2933,8 +3232,8 @@ class _PrincipalPageState
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.right,
                   style: const TextStyle(
-                    color: Color(0xFFFFD700),
-                    fontSize: 38,
+                    color: Color(0xFFF0DCA6),
+                    fontSize: 44,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -3038,7 +3337,14 @@ class _PrincipalPageState
     ];
 
     return LayoutBuilder(
-      builder: (context, constraints) => Column(
+      builder: (context, constraints) {
+        // En una ventana angosta y alta las teclas tienen mucho más espacio.
+        // Escalamos el texto con el ancho para conservar una presencia de
+        // calculadora de escritorio en vez de dejar números diminutos.
+        final fontSize =
+            (constraints.maxWidth / 11).clamp(32.0, 52.0).toDouble();
+        final fontSizeAccion = (fontSize * .55).clamp(17.0, 25.0).toDouble();
+        return Column(
       children: teclas.map((fila) {
         return Expanded(
           child: Padding(
@@ -3058,20 +3364,38 @@ class _PrincipalPageState
                       onPressed: () => _presionarTeclaCalculadora(tecla),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: esIgual
-                            ? const Color(0xFFD4AF37)
+                            ? const Color(0xFFB4944D)
                             : esAccion
                                 ? const Color(0xFF6A3028)
+                                : tecla == ','
+                                    ? const Color(0xFF3B3F45)
+                                    : esOperacion
+                                        ? const Color(0xFF243F55)
+                                        : const Color(0xFF252B31),
+                        foregroundColor:
+                            esIgual
+                                ? const Color(0xFF17191D)
                                 : esOperacion
-                                    ? const Color(0xFF24516A)
-                                    : const Color(0xFF38291F),
-                        foregroundColor: esIgual ? Colors.black : Colors.white,
+                                ? const Color(0xFFD9E6EF)
+                                : Colors.white,
+                        side: esOperacion
+                            ? const BorderSide(color: Color(0xFF6E8AA0))
+                            : BorderSide.none,
+                        elevation: 0,
                         padding: EdgeInsets.zero,
+                        alignment: Alignment.center,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
                       ),
-                      child: Text(tecla == '*' ? String.fromCharCode(0x00D7) : tecla, /*
-                        tecla == '*' ? 'Ã—' : tecla == '/' ? 'Ã·' : tecla,
-                        */ style: TextStyle(
-                          fontSize: esAccion ? 17 : 28,
-                          fontWeight: FontWeight.bold,
+                      child: Center(
+                        child: Text(
+                          tecla == '*' ? String.fromCharCode(0x00D7) : tecla,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: esAccion ? fontSizeAccion : fontSize,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
                       ),
                     ),
@@ -3083,7 +3407,8 @@ class _PrincipalPageState
           ),
         );
       }).toList(),
-      ),
+    );
+      },
     );
   }
 
@@ -3091,9 +3416,9 @@ class _PrincipalPageState
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xFF211712),
+        color: const Color(0xFF1D2228),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFFD4AF37)),
+        border: Border.all(color: const Color(0xFF8E7745)),
       ),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -3313,14 +3638,15 @@ class _PrincipalPageState
                     _botonNuevaCuenta(),
               ),
 
-              const SizedBox(
-                width: 10,
-              ),
-
-              Expanded(
-                child:
-                    _botonImprimir(),
-              ),
+              if (!widget.mobile) ...[
+                const SizedBox(
+                  width: 10,
+                ),
+                Expanded(
+                  child:
+                      _botonImprimir(),
+                ),
+              ],
             ],
           ),
         ],
@@ -4046,7 +4372,7 @@ Future<void> _imprimirRecibo() async {
 
       padding:
           const EdgeInsets.symmetric(
-        vertical: 10,
+        vertical: 8,
         horizontal: 16,
       ),
 
@@ -4076,7 +4402,7 @@ Future<void> _imprimirRecibo() async {
           fontWeight:
               FontWeight.w900,
 
-          fontSize: 22,
+          fontSize: 19,
         ),
       ),
     );

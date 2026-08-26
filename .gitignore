@@ -44,5 +44,8 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
+# Configuración local: no publicar la clave de GoldAPI.
+/lib/gold_api_key.dart
+
 # Widget Preview related
 .widget_preview/

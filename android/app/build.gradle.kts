@@ -47,3 +47,15 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+// Flutter conserva app-release.apk por compatibilidad; exportamos además el
+// archivo final con el nombre comercial en su carpeta de salida.
+val exportScorpGoldMobileApk by tasks.registering(Copy::class) {
+    from(layout.buildDirectory.file("outputs/apk/release/app-release.apk"))
+    into(rootProject.projectDir.parentFile.resolve("build/app/outputs/flutter-apk"))
+    rename { "ScorpGold Mobile.apk" }
+}
+
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    finalizedBy(exportScorpGoldMobileApk)
+}
