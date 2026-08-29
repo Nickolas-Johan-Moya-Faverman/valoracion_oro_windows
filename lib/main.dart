@@ -29,8 +29,8 @@ Future<void> main() async {
       // No usamos pantalla completa: al maximizar, Windows 11 mantiene visible
       // su barra de tareas.
       await windowManager.setFullScreen(false);
-      await windowManager.show();
       await windowManager.maximize();
+      await windowManager.show();
       await windowManager.focus();
     },
   );
@@ -462,10 +462,8 @@ class _PrincipalPageState
   // ==========================================================
 
   double _numero(String texto) {
-    return double.tryParse(
-          texto.trim().replaceAll(',', '.'),
-        ) ??
-        0;
+    final limpio = texto.trim().replaceAll('.', '').replaceAll(',', '.');
+    return double.tryParse(limpio) ?? 0;
   }
 
   Future<bool> _guardarRegistroExcel() async {
@@ -719,12 +717,16 @@ class _PrincipalPageState
         _resultadoCalculadoraConfirmado = false;
       } else if ('+-*/'.contains(tecla)) {
         if (_resultadoCalculadoraConfirmado) {
-          // Tras '=', el resultado se convierte en el primer valor de la
-          // siguiente cuenta: 6 + 6 =, + 5 = da 17.
-          final resultado = _totalCalculadora;
-          _operacionesCalculadora
-            ..clear()
-            ..add(OperacionCalculadora(valor: resultado, operador: tecla));
+          // Tras '=', se sigue la cuenta sin perder el historial: el operador
+          // nuevo se asigna al último término ya confirmado en vez de
+          // reemplazar todo por el resultado. Ej.: 5 * 5 = , - 5 = muestra
+          // "5 x 5 - 5" y no "25 - 5", aunque el total sigue siendo 20.
+          if (_operacionesCalculadora.isNotEmpty) {
+            final ultimo = _operacionesCalculadora.removeLast();
+            _operacionesCalculadora.add(
+              OperacionCalculadora(valor: ultimo.valor, operador: tecla),
+            );
+          }
           _entradaCalculadora = '';
           _resultadoCalculadoraConfirmado = false;
         } else if (_entradaCalculadora.isNotEmpty) {
@@ -891,6 +893,27 @@ class _PrincipalPageState
     }
 
     return partes.length == 1 ? resultado : '$resultado,${partes[1]}';
+  }
+
+  // Formatea lo que el usuario está escribiendo con punto de millar, sin
+  // tocar el valor real almacenado en _entradaCalculadora.
+  String _formatearEntradaConMiles(String entrada) {
+    if (entrada.isEmpty) return entrada;
+
+    final partes = entrada.split(',');
+    String entero = partes[0];
+    final negativo = entero.startsWith('-');
+    if (negativo) entero = entero.substring(1);
+
+    String resultado = '';
+    for (int i = 0; i < entero.length; i++) {
+      resultado += entero[i];
+      final restantes = entero.length - i - 1;
+      if (restantes > 0 && restantes % 3 == 0) resultado += '.';
+    }
+
+    if (negativo) resultado = '-$resultado';
+    return partes.length > 1 ? '$resultado,${partes[1]}' : resultado;
   }
 
   // ==========================================================
@@ -1300,11 +1323,7 @@ class _PrincipalPageState
   }
 
   String _formatearNumeroTabla(double valor) {
-    if (valor == valor.roundToDouble()) {
-      return valor.toStringAsFixed(0);
-    }
-
-    return valor.toStringAsFixed(2).replaceAll('.', ',');
+    return _formatearNumeroOperacion(valor);
   }
 
   Color _colorFilaIluminada(double ley) {
@@ -1959,55 +1978,123 @@ class _PrincipalPageState
       return;
     }
 
-    final datos = <int>[0x1B, 0x40];
+    final ahora = DateTime.now();
+    final fecha = '${ahora.day.toString().padLeft(2, '0')}/'
+        '${ahora.month.toString().padLeft(2, '0')}/${ahora.year}';
+    final hora = '${ahora.hour.toString().padLeft(2, '0')}:'
+        '${ahora.minute.toString().padLeft(2, '0')}';
 
-    void texto(
-      String contenido, {
-      bool negrita = false,
-      bool grande = false,
-      int alineacion = 0,
-    }) {
-      datos.addAll([0x1B, 0x21, grande ? 0x10 : 0x00]);
-      datos.addAll([0x1B, 0x45, negrita ? 0x01 : 0x00]);
-      datos.addAll([0x1B, 0x61, alineacion]);
+    final datos = <int>[];
+
+    // ----------------------------------------------------------
+    // INICIALIZAR IMPRESORA — idéntico a _imprimirRecibo
+    // ----------------------------------------------------------
+    datos.addAll([0x1B, 0x40]);
+    datos.addAll([0x1B, 0x4D, 0x01]); // Font B
+
+    const int ancho = 64; // columnas físicas reales confirmadas en tu equipo
+
+    const int tamanoNormal = 0x00;
+    const int tamanoAlto = 0x11;   // alto x2, ancho x2 — igual que las operaciones
+    const int tamanoTitulo = 0x11;
+
+    void negrita(bool activar) =>
+        datos.addAll([0x1B, 0x45, activar ? 0x01 : 0x00]);
+    void tamano(int n) => datos.addAll([0x1D, 0x21, n]);
+    void alinear(int codigo) => datos.addAll([0x1B, 0x61, codigo]);
+
+    void textoAltoSinNegrita(String contenido, {int alineacion = 0}) {
+      negrita(false);
+      tamano(tamanoAlto);
+      alinear(alineacion);
       datos.addAll(contenido.codeUnits);
+      datos.add(0x0A);
+      tamano(tamanoNormal);
+    }
+
+    void textoFecha(String contenido, {int alineacion = 0}) {
+      negrita(false);
+      tamano(0x01); // alto x2, ancho x1
+      alinear(alineacion);
+      datos.addAll(contenido.codeUnits);
+      datos.add(0x0A);
+      tamano(tamanoNormal);
+    }
+
+    void textoTitulo(String contenido,
+        {bool negritaTexto = true, int alineacion = 1}) {
+      negrita(negritaTexto);
+      tamano(tamanoTitulo);
+      alinear(alineacion);
+      datos.addAll(contenido.codeUnits);
+      datos.add(0x0A);
+      tamano(tamanoNormal);
+      negrita(false);
+    }
+
+    void lineaCompleta() {
+      negrita(false);
+      tamano(tamanoNormal);
+      alinear(0);
+      datos.addAll(List<int>.filled(ancho, '='.codeUnitAt(0)));
       datos.add(0x0A);
     }
 
-    String fila(String ley, String precio, String pepa) {
-      return '|${ley.padRight(5)}|${precio.padLeft(17)}|${pepa.padLeft(15)}|';
+    // ----------------------------------------------------------
+    // CELDAS DE LA TABLA — una sola línea por fila, con bordes, en 2x2.
+    // colLey + colPrecio + colPepa + 4 bordes = 41 caracteres, muy por
+    // debajo de las 64 columnas reales, así que entra sin problema.
+    // ----------------------------------------------------------
+    const int colLey = 5;
+    const int colPrecio = 12;
+    const int colPepa = 11;
+
+    String filaTexto(String ley, String precio, String pepa) {
+      return '|${ley.padRight(colLey)}'
+          '|${precio.padLeft(colPrecio)}'
+          '|${pepa.padLeft(colPepa)}|';
     }
 
-    const separadorCeldas = '+-----+-----------------+---------------+';
+    final separadorCeldas =
+        '+${'-' * colLey}+${'-' * colPrecio}+${'-' * colPepa}+';
 
-    final ahora = DateTime.now();
-    final fechaHora =
-        '${ahora.day.toString().padLeft(2, '0')}/${ahora.month.toString().padLeft(2, '0')}/${ahora.year} '
-        '${ahora.hour.toString().padLeft(2, '0')}:${ahora.minute.toString().padLeft(2, '0')}';
+    void filaTabla(String contenido, {bool negritaTexto = false}) {
+      negrita(negritaTexto);
+      tamano(tamanoAlto);
+      alinear(0);
+      datos.addAll(contenido.codeUnits);
+      datos.add(0x0A);
+      tamano(tamanoNormal);
+      negrita(false);
+    }
 
-    texto(
-      'VALORACION DE ORO',
-      negrita: true,
-      grande: true,
-      alineacion: 1,
-    );
-    texto('FECHA: $fechaHora', alineacion: 2);
-    texto('REFERENCIAS DE VALORACIÓN', negrita: true, alineacion: 1);
-    texto('PRECIO INTERNACIONAL DEL ORO');
-    texto(
-      'USD ${_formatearNumeroOperacion(_numero(cotizacionController.text))} POR ONZA TROY',
-    );
-    texto('TIPO DE CAMBIO APLICADO');
-    texto(
-      'Bs. ${_formatearNumeroOperacion(_numero(tipoCambioController.text))} POR USD',
-    );
-    texto('------------------------------------------');
+    // ----------------------------------------------------------
+    // ENCABEZADO GENERAL
+    // ----------------------------------------------------------
+    lineaCompleta();
+    textoTitulo('TABLA DE COTIZACION');
+    lineaCompleta();
 
-    texto(
-      fila('LEY', 'PRECIO BASE', 'PEPA'),
-      negrita: true,
+    // 1) Fecha primero, a la derecha.
+    textoFecha('$fecha $hora', alineacion: 2);
+
+    // 2) Onza y tipo de cambio: mismo tamaño que las operaciones (2x2),
+    //    sin negrita.
+    textoAltoSinNegrita(
+      'ONZA TROY: ${_formatearNumeroOperacion(_numero(cotizacionController.text))} g.',
     );
-    texto(separadorCeldas, negrita: true);
+    textoAltoSinNegrita(
+      'TIPO CAMBIO: ${_formatearNumeroOperacion(_numero(tipoCambioController.text))} Bs./USD',
+    );
+
+    lineaCompleta();
+
+    // ----------------------------------------------------------
+    // TABLA — encabezado + filas, todo en 2x2, una sola línea por fila
+    // ----------------------------------------------------------
+    filaTabla(separadorCeldas, negritaTexto: true);
+    filaTabla(filaTexto('LEY', 'PRECIO', 'PEPA'), negritaTexto: true);
+    filaTabla(separadorCeldas, negritaTexto: true);
 
     for (int index = 0; index < leyes.length; index++) {
       final ley = leyes[index];
@@ -2022,21 +2109,21 @@ class _PrincipalPageState
       );
       final pepa = _pepasEditadas[index] ?? pepaCalculada;
 
-      texto(
-        fila(
+      filaTabla(
+        filaTexto(
           _formatearNumeroTabla(ley),
           _formatearNumeroTabla(precio),
           pepa == null ? '-' : _formatearNumeroTabla(pepa),
         ),
       );
-      texto(separadorCeldas);
+      filaTabla(separadorCeldas);
     }
 
     datos.addAll([0x0A, 0x0A, 0x0A, 0x1D, 0x56, 0x01]);
 
     final resultado = await _directprint.print(
       impresora,
-      'Tabla de valoracion',
+      'Tabla de cotizacion',
       Uint8List.fromList(datos),
     );
 
@@ -3183,11 +3270,56 @@ class _PrincipalPageState
       partes.add(_formatearNumeroOperacion(operacion.valor));
       if (operacion.operador != null) {
         partes.add(
-          operacion.operador == '*' ? String.fromCharCode(0x00D7) : operacion.operador!,
+          operacion.operador == '*'
+              ? String.fromCharCode(0x00D7)
+              : operacion.operador == '/'
+                  ? String.fromCharCode(0x00F7)
+                  : operacion.operador!,
         );
       }
     }
-    if (_entradaCalculadora.isNotEmpty) partes.add(_entradaCalculadora);
+    if (_entradaCalculadora.isNotEmpty) {
+      partes.add(_formatearEntradaConMiles(_entradaCalculadora));
+    }
+    return partes.join(' ');
+  }
+
+  /// A diferencia de _expresionCalculadora (que muestra todo tal cual se
+  /// tecleó), esta va colapsando cada grupo de multiplicación/división ya
+  /// completo a su resultado. Ej.: "5 x 5 - 6" se muestra aquí como "25 - 6".
+  String get _expresionReducida {
+    final lineas = _lineasCalculadora;
+    if (lineas.isEmpty) return '';
+
+    final partes = <String>[];
+    int index = 0;
+    bool esPrimero = true;
+
+    while (index < lineas.length) {
+      final operadorQuePrecede =
+          index == 0 ? '+' : (lineas[index - 1].operador ?? '+');
+      double termino = lineas[index].valor;
+
+      while (index < lineas.length - 1 &&
+          (lineas[index].operador == '*' || lineas[index].operador == '/')) {
+        final siguiente = lineas[index + 1].valor;
+        if (lineas[index].operador == '*') {
+          termino *= siguiente;
+        } else if (siguiente != 0) {
+          termino /= siguiente;
+        }
+        index++;
+      }
+
+      if (!esPrimero) {
+        partes.add(operadorQuePrecede);
+      }
+      partes.add(_formatearNumeroOperacion(termino));
+      esPrimero = false;
+
+      index++;
+    }
+
     return partes.join(' ');
   }
 
@@ -3195,7 +3327,7 @@ class _PrincipalPageState
     final expresion = _expresionCalculadora;
     final valorPantalla = _resultadoCalculadoraConfirmado
         ? _formatearBolivianos(_totalCalculadora)
-        : (expresion.isEmpty ? '0' : expresion);
+        : (_expresionReducida.isEmpty ? '0' : _expresionReducida);
 
     return Container(
       constraints: const BoxConstraints(minHeight: 124),
@@ -3336,79 +3468,75 @@ class _PrincipalPageState
       ['LIMPIAR', 'BORRAR', '='],
     ];
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        // En una ventana angosta y alta las teclas tienen mucho más espacio.
-        // Escalamos el texto con el ancho para conservar una presencia de
-        // calculadora de escritorio en vez de dejar números diminutos.
-        final fontSize =
-            (constraints.maxWidth / 11).clamp(32.0, 52.0).toDouble();
-        final fontSizeAccion = (fontSize * .55).clamp(17.0, 25.0).toDouble();
-        return Column(
+    return Column(
       children: teclas.map((fila) {
         return Expanded(
           child: Padding(
-          padding: const EdgeInsets.all(3),
-          child: Row(
-            children: fila.map((tecla) {
-              final esIgual = tecla == '=';
-              final esAccion = tecla == 'LIMPIAR' || tecla == 'BORRAR';
-              final esOperacion = '/%*+-'.contains(tecla);
-              return Expanded(
-                flex: esIgual ? 3 : 1,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 2),
-                  child: SizedBox(
-                    height: double.infinity,
-                    child: ElevatedButton(
-                      onPressed: () => _presionarTeclaCalculadora(tecla),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: esIgual
-                            ? const Color(0xFFB4944D)
-                            : esAccion
-                                ? const Color(0xFF6A3028)
-                                : tecla == ','
-                                    ? const Color(0xFF3B3F45)
-                                    : esOperacion
-                                        ? const Color(0xFF243F55)
-                                        : const Color(0xFF252B31),
-                        foregroundColor:
-                            esIgual
-                                ? const Color(0xFF17191D)
-                                : esOperacion
-                                ? const Color(0xFFD9E6EF)
-                                : Colors.white,
-                        side: esOperacion
-                            ? const BorderSide(color: Color(0xFF6E8AA0))
-                            : BorderSide.none,
-                        elevation: 0,
-                        padding: EdgeInsets.zero,
-                        alignment: Alignment.center,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+            padding: const EdgeInsets.all(3),
+            child: Row(
+              children: fila.map((tecla) {
+                final esIgual = tecla == '=';
+                final esAccion = tecla == 'LIMPIAR' || tecla == 'BORRAR';
+                final esOperacion = '/%*+-'.contains(tecla);
+                return Expanded(
+                  flex: esIgual ? 3 : 1,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    child: SizedBox(
+                      height: double.infinity,
+                      child: ElevatedButton(
+                        onPressed: () => _presionarTeclaCalculadora(tecla),
+                        style: ElevatedButton.styleFrom(
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          backgroundColor: esIgual
+                              ? const Color(0xFFB4944D)
+                              : esAccion
+                                  ? const Color(0xFF6A3028)
+                                  : tecla == ','
+                                      ? const Color(0xFF3B3F45)
+                                      : esOperacion
+                                          ? const Color(0xFF243F55)
+                                          : const Color(0xFF252B31),
+                          foregroundColor: esIgual
+                              ? const Color(0xFF17191D)
+                              : esOperacion
+                                  ? const Color(0xFFD9E6EF)
+                                  : Colors.white,
+                          side: esOperacion
+                              ? const BorderSide(color: Color(0xFF6E8AA0))
+                              : BorderSide.none,
+                          elevation: 0,
+                          padding: const EdgeInsets.all(4),
+                          alignment: Alignment.center,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
                         ),
-                      ),
-                      child: Center(
-                        child: Text(
-                          tecla == '*' ? String.fromCharCode(0x00D7) : tecla,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: esAccion ? fontSizeAccion : fontSize,
-                            fontWeight: FontWeight.bold,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            tecla == '*'
+                                ? String.fromCharCode(0x00D7)
+                                : tecla == '/'
+                                    ? String.fromCharCode(0x00F7)
+                                    : tecla,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: esAccion ? 26 : 48,
+                              fontWeight: FontWeight.bold,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              );
-            }).toList(),
-          ),
+                );
+              }).toList(),
+            ),
           ),
         );
       }).toList(),
-    );
-      },
     );
   }
 
@@ -3890,475 +4018,271 @@ class _PrincipalPageState
 // - Sin espacios innecesarios entre operaciones.
 // ============================================================
 
-Future<void> _imprimirRecibo() async {
-  const imprimirCalculadora = true;
-  final lineasCalculadora = _lineasCalculadora;
+  Future<void> _imprimirRecibo() async {
+    const imprimirCalculadora = true;
+    final lineasCalculadora = _lineasCalculadora;
 
-  if (!_resultadoCalculadoraConfirmado || lineasCalculadora.isEmpty) {
-    if (!mounted) return;
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text(
-          'Complete la operaciÃ³n y pulse = antes de imprimir.',
-          style: TextStyle(
-            fontSize: 20,
+    if (!_resultadoCalculadoraConfirmado || lineasCalculadora.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Complete la operación y pulse = antes de imprimir.',
+            style: TextStyle(fontSize: 20),
           ),
         ),
-      ),
+      );
+      return;
+    }
+
+    final total = imprimirCalculadora ? _totalCalculadora : _saldoCuenta;
+    final ahora = DateTime.now();
+    final fecha = '${ahora.day.toString().padLeft(2, '0')}/'
+        '${ahora.month.toString().padLeft(2, '0')}/${ahora.year}';
+    final hora = '${ahora.hour.toString().padLeft(2, '0')}:'
+        '${ahora.minute.toString().padLeft(2, '0')}';
+
+    final datos = <int>[];
+
+    // ----------------------------------------------------------
+    // INICIALIZAR IMPRESORA
+    // ----------------------------------------------------------
+    datos.addAll([0x1B, 0x40]); // reset
+    datos.addAll([0x1B, 0x4D, 0x01]); // Font B (64 columnas)
+
+    const int ancho = 64;
+
+    // GS ! n = (magnificacionAncho << 4) | magnificacionAlto, cada una 0-7.
+    // Solo tocamos el ALTO para agrandar texto: así cada caracter sigue
+    // ocupando el mismo espacio horizontal y las 64 columnas siguen
+    // cuadrando (nada de saltos raros). El tamaño "título" agranda ambas
+    // dimensiones porque es texto corto y centrado.
+    const int tamanoNormal = 0x00;
+    const int tamanoAlto = 0x11;   // ahora alto x2, ancho x2
+    const int tamanoTitulo = 0x11; // ahora ancho x2, alto x2
+
+    void negrita(bool activar) =>
+        datos.addAll([0x1B, 0x45, activar ? 0x01 : 0x00]);
+    void tamano(int n) => datos.addAll([0x1D, 0x21, n]);
+    void alinear(int codigo) => datos.addAll([0x1B, 0x61, codigo]);
+
+    void textoNormal(String contenido,
+        {bool negritaTexto = false, int alineacion = 0}) {
+      negrita(negritaTexto);
+      tamano(tamanoNormal);
+      alinear(alineacion);
+      datos.addAll(contenido.codeUnits);
+      datos.add(0x0A);
+      negrita(false);
+    }
+
+    void textoAlto(String contenido,
+        {bool negritaTexto = false, int alineacion = 0}) {
+      negrita(negritaTexto);
+      tamano(tamanoAlto);
+      alinear(alineacion);
+      datos.addAll(contenido.codeUnits);
+      datos.add(0x0A);
+      tamano(tamanoNormal);
+      negrita(false);
+    }
+
+    void textoFecha(String contenido) {
+      negrita(false);
+      datos.addAll([0x1D, 0x21, 0x01]); // alto x2, ancho x1
+      alinear(0); // izquierda
+      datos.addAll(contenido.codeUnits);
+      datos.add(0x0A);
+      tamano(tamanoNormal);
+    }
+
+    void textoTitulo(String contenido,
+        {bool negritaTexto = true, int alineacion = 1}) {
+      negrita(negritaTexto);
+      tamano(tamanoTitulo);
+      alinear(alineacion);
+      datos.addAll(contenido.codeUnits);
+      datos.add(0x0A);
+      tamano(tamanoNormal);
+      negrita(false);
+    }
+
+  void operacionCalculadora(
+      String signo,
+      String numero, {
+      bool negritaTexto = true,
+    }) {
+    negrita(negritaTexto);
+    tamano(tamanoAlto); // 0x11 = ancho x2 + alto x2
+    alinear(0);
+
+    const int anchoLogico = 32;
+
+    // Espacio reservado para el signo.
+    const int anchoSigno = 2;
+
+    // Buscamos el número más largo de todas las operaciones
+    final numeros = lineasCalculadora.map(
+      (linea) => _formatearNumeroOperacion(linea.valor),
     );
 
-    return;
-  }
+    final int longitudMaxima = numeros.fold<int>(
+      0,
+      (maximo, actual) =>
+          actual.length > maximo ? actual.length : maximo,
+    );
 
-  final total = imprimirCalculadora ? _totalCalculadora : _saldoCuenta;
+    // El número queda alineado a la derecha.
+    final numeroAlineado = numero.padLeft(
+      longitudMaxima,
+    );
 
-  final ahora = DateTime.now();
-
-  final fecha =
-      '${ahora.day.toString().padLeft(2, '0')}/'
-      '${ahora.month.toString().padLeft(2, '0')}/'
-      '${ahora.year}';
-
-  final hora =
-      '${ahora.hour.toString().padLeft(2, '0')}:'
-      '${ahora.minute.toString().padLeft(2, '0')}';
-
-  final datos = <int>[];
-
-  // ==========================================================
-  // INICIALIZAR IMPRESORA
-  // ==========================================================
-
-  datos.addAll([
-    0x1B,
-    0x40,
-  ]);
-
-  // ==========================================================
-  // TEXTO GRANDE
-  //
-  // IMPORTANTE:
-  //
-  // 0x01 = DOBLE ALTO + ANCHO NORMAL
-  //
-  // Antes utilizábamos 0x01 pensando solamente en agrandar
-  // la letra, pero el comando GS ! también afecta el ancho.
-  //
-  // Aquí utilizamos comandos separados:
-  //
-  // ESC ! 0x10 = doble alto
-  // ESC ! 0x00 = normal
-  //
-  // De esta manera NO comprimimos el interletrado.
-  // ==========================================================
-
-  void textoGrande(
-    String contenido, {
-    bool negrita = false,
-    int alineacion = 0,
-  }) {
-    // -----------------------------------------------
-    // NEGRITA
-    // -----------------------------------------------
-
-    datos.addAll([
-      0x1B,
-      0x45,
-      negrita ? 0x01 : 0x00,
-    ]);
-
-    // -----------------------------------------------
-    // DOBLE ALTO Y DOBLE ANCHO PARA CONSERVAR LA PROPORCIÃ“N
+    // Construimos:
     //
-    // ESC ! 0x30
-    // -----------------------------------------------
+    // +  23
+    // - 1222
+    // *  45
+    //
+    final texto = '$signo $numeroAlineado';
 
-    datos.addAll([
-      0x1B,
-      0x21,
-      0x10,
-    ]);
+    // Seguridad para no superar las 32 columnas lógicas.
+    final textoFinal = texto.length > anchoLogico
+        ? texto.substring(0, anchoLogico)
+        : texto;
 
-    // ESC ! puede reiniciar estilos; aplicamos negrita despuÃ©s del tamaÃ±o.
-    datos.addAll([
-      0x1B,
-      0x45,
-      negrita ? 0x01 : 0x00,
-    ]);
-
-    // -----------------------------------------------
-    // ALINEACIÓN
-    // -----------------------------------------------
-
-    datos.addAll([
-      0x1B,
-      0x61,
-      alineacion,
-    ]);
-
-    // -----------------------------------------------
-    // TEXTO
-    // -----------------------------------------------
-
-    datos.addAll(
-      contenido.codeUnits,
-    );
-
+    datos.addAll(textoFinal.codeUnits);
     datos.add(0x0A);
 
-    // -----------------------------------------------
-    // VOLVER A NORMAL
-    // -----------------------------------------------
-
-    datos.addAll([
-      0x1B,
-      0x21,
-      0x00,
-    ]);
-
-    datos.addAll([
-      0x1B,
-      0x45,
-      0x00,
-    ]);
+    tamano(tamanoNormal);
+    negrita(false);
   }
 
-  // ==========================================================
-  // LÍNEA COMPLETA
-  // ==========================================================
-
-  void lineaCompleta() {
-    datos.addAll([
-      0x1B,
-      0x45,
-      0x00,
-    ]);
-
-    // Fuente normal para la línea
-    datos.addAll([
-      0x1B,
-      0x21,
-      0x00,
-    ]);
-
-    datos.addAll([
-      0x1B,
-      0x61,
-      0x00,
-    ]);
-
-    datos.addAll(
-      '================================================'
-          .codeUnits,
-    );
-
-    datos.add(0x0A);
-  }
-
-  // ==========================================================
-  // OPERACIÓN ALINEADA
-  //
-  // Ahora el ancho vuelve a ser el normal.
-  //
-  // La TM-T20III trabaja normalmente con aproximadamente
-  // 48 caracteres por línea usando fuente normal.
-  // ==========================================================
-
-  void operacionDerecha(
-    String izquierda,
-    String derecha, {
-    bool negrita = false,
-  }) {
-    const int ancho = 48;
-
-    // -----------------------------------------------
-    // NEGRITA
-    // -----------------------------------------------
-
-    datos.addAll([
-      0x1B,
-      0x45,
-      negrita ? 0x01 : 0x00,
-    ]);
-
-    // -----------------------------------------------
-    // Fuente normal: las lÃ­neas largas no se recortan.
-    // -----------------------------------------------
-
-    datos.addAll([
-      0x1B,
-      0x21,
-      0x10,
-    ]);
-
-    // ESC ! puede reiniciar estilos; aplicamos negrita despuÃ©s del tamaÃ±o.
-    datos.addAll([
-      0x1B,
-      0x45,
-      negrita ? 0x01 : 0x00,
-    ]);
-
-    // -----------------------------------------------
-    // ALINEACIÓN IZQUIERDA
-    // -----------------------------------------------
-
-    datos.addAll([
-      0x1B,
-      0x61,
-      0x00,
-    ]);
-
-    // -----------------------------------------------
-    // CALCULAR ESPACIO
-    // -----------------------------------------------
-
-    final maxIzquierda =
-        ancho - derecha.length - 1;
-
-    String textoIzquierda = izquierda;
-
-    if (textoIzquierda.length > maxIzquierda) {
-      textoIzquierda =
-          textoIzquierda.substring(
-        0,
-        maxIzquierda,
-      );
+    void lineaCompleta() {
+      negrita(false);
+      tamano(tamanoNormal);
+      alinear(0);
+      datos.addAll(List<int>.filled(ancho, '='.codeUnitAt(0)));
+      datos.add(0x0A);
     }
 
-    final espacios =
-        ancho -
-        textoIzquierda.length -
-        derecha.length;
+    // Izquierda + derecha en tamaño "alto" (más legible) sin tocar el
+    // ancho, así el padding de columnas sigue siendo válido.
+    void operacionDerecha(String izquierda, String derecha,
+        {bool negritaTexto = true}) {
+      negrita(negritaTexto);
+      tamano(tamanoAlto); // 0x11 = ancho x2 + alto x2
+      alinear(0);
 
-    // -----------------------------------------------
-    // TEXTO IZQUIERDA
-    // -----------------------------------------------
+      // Con ancho x2, las 64 columnas físicas equivalen
+      // aproximadamente a 32 caracteres lógicos.
+      const int anchoLogico = 32;
 
-    datos.addAll(
-      textoIzquierda.codeUnits,
-    );
+      final maxIzquierda = anchoLogico - derecha.length - 1;
 
-    // -----------------------------------------------
-    // ESPACIOS
-    // -----------------------------------------------
+      String textoIzquierda = izquierda;
 
-    datos.addAll(
-      List<int>.filled(
-        espacios > 0
-            ? espacios
-            : 1,
-        0x20,
-      ),
-    );
-
-    // -----------------------------------------------
-    // TEXTO DERECHA
-    // -----------------------------------------------
-
-    datos.addAll(
-      derecha.codeUnits,
-    );
-
-    datos.add(0x0A);
-
-    // -----------------------------------------------
-    // VOLVER A NORMAL
-    // -----------------------------------------------
-
-    datos.addAll([
-      0x1B,
-      0x21,
-      0x00,
-    ]);
-
-    datos.addAll([
-      0x1B,
-      0x45,
-      0x00,
-    ]);
-  }
-
-  // ==========================================================
-  // ENCABEZADO
-  // ==========================================================
-
-  lineaCompleta();
-
-  textoGrande(
-    'NOTA DE PAGO',
-    negrita: true,
-    alineacion: 1,
-  );
-
-  lineaCompleta();
-
-  textoGrande(
-    'FECHA: $fecha $hora',
-    alineacion: 2,
-  );
-
-  // ==========================================================
-  // OPERACIONES
-  // ==========================================================
-
-  if (imprimirCalculadora) {
-    for (int index = 0; index < lineasCalculadora.length; index++) {
-      final linea = lineasCalculadora[index];
-      final operador = switch (linea.operador) {
-        '*' => ' x',
-        '/' => ' /',
-        '+' => ' +',
-        '-' => ' -',
-        _ => index == lineasCalculadora.length - 1 ? ' =' : '',
-      };
-
-      operacionDerecha(
-        '',
-        '${_formatearNumeroOperacion(linea.valor)}$operador',
-      );
-    }
-  } else {
-    int numeroCompra = 0;
-
-    for (final operacion in _operaciones) {
-      if (operacion.tipo == 'COMPRA') {
-        numeroCompra++;
-
-      // -----------------------------------------------
-      // COMPRA
-      // -----------------------------------------------
-
-      textoGrande(
-        'COMPRA $numeroCompra',
-        negrita: true,
-        alineacion: 0,
-      );
-
-      // -----------------------------------------------
-      // PESO × PRECIO + IMPORTE
-      // -----------------------------------------------
-
-      final descripcion =
-          '${_formatearNumeroOperacion(operacion.peso)} g. x '
-          '${_formatearNumeroOperacion(operacion.precio)} Bs.';
-
-      final importe =
-          '+${_formatearNumeroOperacion(operacion.importe)} Bs.';
-
-      operacionDerecha(
-        descripcion,
-        importe,
-      );
-      } else {
-      // -----------------------------------------------
-      // ADELANTO
-      // -----------------------------------------------
-
-      textoGrande(
-        'ADELANTO',
-        negrita: true,
-        alineacion: 0,
-      );
-
-      final importe =
-          '-${_formatearNumeroOperacion(operacion.importe)} Bs.';
-
-        operacionDerecha(
-          '',
-          importe,
+      if (textoIzquierda.length > maxIzquierda) {
+        textoIzquierda = textoIzquierda.substring(
+          0,
+          maxIzquierda.clamp(0, textoIzquierda.length),
         );
       }
+
+      final espacios =
+          anchoLogico - textoIzquierda.length - derecha.length;
+
+      datos.addAll(textoIzquierda.codeUnits);
+
+      datos.addAll(
+        List<int>.filled(
+          espacios > 0 ? espacios : 0,
+          0x20,
+        ),
+      );
+
+      datos.addAll(derecha.codeUnits);
+      datos.add(0x0A);
+
+      tamano(tamanoNormal);
+      negrita(false);
+    }
+
+    // ----------------------------------------------------------
+    // ENCABEZADO
+    // ----------------------------------------------------------
+    lineaCompleta();
+    textoTitulo('NOTA DE PAGO');
+    lineaCompleta();
+    textoFecha('FECHA: $fecha $hora');
+
+    // ----------------------------------------------------------
+    // OPERACIONES
+    // No fijamos interlineado manual (el ESC 3 60 que tenías antes):
+    // eso dejaba huecos enormes cuando el texto era más chico que ese
+    // interlineado fijo. La impresora ajusta sola el alto de línea al
+    // tamaño de fuente activo.
+    // ----------------------------------------------------------
+    if (imprimirCalculadora) {
+      for (int index = 0; index < lineasCalculadora.length; index++) {
+        final linea = lineasCalculadora[index];
+        final numeroTexto = _formatearNumeroOperacion(linea.valor);
+
+        if (index == 0) {
+          operacionDerecha('', numeroTexto);
+        } else {
+          final operadorAnterior = lineasCalculadora[index - 1].operador;
+          final simbolo = switch (operadorAnterior) {
+            '*' => 'x',
+            '/' => String.fromCharCode(0xF6),
+            '+' => '+',
+            '-' => '-',
+            _ => '',
+          };
+          operacionDerecha('', '$simbolo $numeroTexto');
+        }
+      }
+    }
+
+    // ----------------------------------------------------------
+    // TOTAL FINAL
+    // ----------------------------------------------------------
+    lineaCompleta();
+    operacionDerecha(
+      'TOTAL A PAGAR',
+      '= ${_formatearBolivianos(total < 0 ? 0.0 : total)} Bs.',
+    );
+    lineaCompleta();
+    textoTitulo('CANCELADO');
+    lineaCompleta();
+
+    datos.addAll([0x0A, 0x0A, 0x0A, 0x0A, 0x0A]);
+    datos.addAll([0x1D, 0x56, 0x01]); // corte de papel
+
+    final resultado = await _directprint.print(
+      impresora,
+      'Nota de Pago',
+      Uint8List.fromList(datos),
+    );
+
+    if (!mounted) return;
+
+    if (resultado == 'OK') {
+      await _guardarRegistroExcel();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('✓ Recibo enviado directamente a la Epson',
+              style: TextStyle(fontSize: 20)),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error de impresión: $resultado',
+              style: const TextStyle(fontSize: 20)),
+        ),
+      );
     }
   }
-
-  // ==========================================================
-  // TOTAL FINAL
-  // ==========================================================
-
-  lineaCompleta();
-
-  operacionDerecha(
-    'SALDO A PAGAR:',
-    '${_formatearBolivianos(
-      total < 0 ? 0.0 : total,
-    )} Bs.',
-    negrita: true,
-  );
-
-  lineaCompleta();
-
-  textoGrande(
-    'CANCELADO',
-    negrita: true,
-    alineacion: 1,
-  );
-
-  lineaCompleta();
-
-  // ==========================================================
-  // ESPACIO FINAL PARA CORTE
-  // ==========================================================
-
-  datos.addAll([
-    0x0A,
-    0x0A,
-    0x0A,
-    0x0A,
-    0x0A,
-  ]);
-
-  // ==========================================================
-  // CORTE DE PAPEL
-  // ==========================================================
-
-  datos.addAll([
-    0x1D,
-    0x56,
-    0x01,
-  ]);
-
-  // ==========================================================
-  // IMPRIMIR
-  // ==========================================================
-
-  final resultado =
-      await _directprint.print(
-    impresora,
-    'Nota de Pago',
-    Uint8List.fromList(
-      datos,
-    ),
-  );
-
-  if (!mounted) return;
-
-  if (resultado == 'OK') {
-    await _guardarRegistroExcel();
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text(
-          '✓ Recibo enviado directamente a la Epson',
-          style: TextStyle(
-            fontSize: 20,
-          ),
-        ),
-      ),
-    );
-  } else {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Error de impresión: $resultado',
-          style: const TextStyle(
-            fontSize: 20,
-          ),
-        ),
-      ),
-    );
-  }
-}
 
   // ==========================================================
   // TÍTULO PANEL
