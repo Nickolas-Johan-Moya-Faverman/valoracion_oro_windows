@@ -7,9 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:directprint/directprint.dart';
 import 'package:window_manager/window_manager.dart';
-import 'package:http/http.dart' as http;
-
-import 'gold_api_key.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -234,19 +231,51 @@ class PrincipalPage extends StatefulWidget {
       _PrincipalPageState();
 }
 
+/// Fuerza que cualquier punto tecleado se convierta en coma decimal, sin
+/// importar qué tecla decimal muestre el teclado numérico del teléfono
+/// (algunos Android muestran "." según el idioma/región del sistema).
+/// También filtra cualquier caracter que no sea dígito o coma, y permite
+/// solo una coma.
+class FormateadorDecimalComa extends TextInputFormatter {
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final textoConvertido = newValue.text.replaceAll('.', ',');
+
+    final buffer = StringBuffer();
+    bool comaVista = false;
+
+    for (final caracter in textoConvertido.split('')) {
+      if (caracter == ',') {
+        if (comaVista) continue;
+        comaVista = true;
+        buffer.write(caracter);
+      } else if (RegExp(r'[0-9]').hasMatch(caracter)) {
+        buffer.write(caracter);
+      }
+      // Cualquier otro caracter (letras, símbolos) se descarta.
+    }
+
+    final resultado = buffer.toString();
+
+    // Reubica el cursor al final del texto filtrado para evitar offsets
+    // inválidos cuando se descartan caracteres.
+    final cursorPos = resultado.length;
+
+    return TextEditingValue(
+      text: resultado,
+      selection: TextSelection.collapsed(offset: cursorPos),
+    );
+  }
+}
+
 class _PrincipalPageState
     extends State<PrincipalPage> {
 
   static const MethodChannel _tecladoTactilWindows = MethodChannel(
     'valoracion_oro_windows/touch_keyboard',
-  );
-
-  // Se pasa al compilar con --dart-define=GOLD_API_KEY=... y nunca se guarda
-  // en el código fuente. Para una versión comercial, la llamada debe pasar
-  // por un servidor propio para que la clave no pueda extraerse del ejecutable.
-  static const String _goldApiKey = String.fromEnvironment(
-    'GOLD_API_KEY',
-    defaultValue: goldApiKey,
   );
 
   // ==========================================================
@@ -387,10 +416,6 @@ class _PrincipalPageState
 
   double _cotizacionAplicada = 0;
   double _tipoCambioAplicado = 0;
-  double? _cotizacionBid;
-  double? _cotizacionAsk;
-  DateTime? _fechaCotizacion;
-  bool _consultandoGuiaOro = true;
 
   // ==========================================================
   // ESTADO DE ACTUALIZACIÓN
@@ -431,11 +456,6 @@ class _PrincipalPageState
   @override
   void initState() {
     super.initState();
-    // Una consulta al abrir la aplicación conserva la guía actualizada sin
-    // agotar las 100 consultas mensuales del plan gratuito.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _actualizarGuiaOro();
-    });
   }
 
   // ==========================================================
@@ -919,52 +939,6 @@ class _PrincipalPageState
   // ==========================================================
   // ACTUALIZAR VALORES
   // ==========================================================
-
-  Future<({double bid, double ask})> _obtenerCotizacionGoldApi() async {
-    final respuesta = await http
-        .get(
-          Uri.parse(
-            'https://www.goldapi.io/api/price/XAU/USD?'
-            'melt_price=true&currency_info=true&purity=false',
-          ),
-          headers: {'x-access-token': _goldApiKey},
-        )
-        .timeout(const Duration(seconds: 12));
-
-    if (respuesta.statusCode != 200) {
-      throw Exception('GoldAPI respondió ${respuesta.statusCode}.');
-    }
-
-    final datos = jsonDecode(respuesta.body) as Map<String, dynamic>;
-    final bid = (datos['bid'] as num?)?.toDouble();
-    final ask = (datos['ask'] as num?)?.toDouble();
-    if (bid == null || ask == null || bid <= 0 || ask <= 0) {
-      throw Exception('GoldAPI no devolvió BID y ASK válidos.');
-    }
-
-    return (bid: bid, ask: ask);
-  }
-
-  /// Actualiza únicamente el texto de referencia BID/ASK. No modifica los
-  /// campos de la tabla ni los valores que se usan en sus cálculos.
-  Future<void> _actualizarGuiaOro() async {
-    if (_goldApiKey.isEmpty) return;
-
-    try {
-      final cotizacion = await _obtenerCotizacionGoldApi();
-      if (!mounted) return;
-      setState(() {
-        _cotizacionBid = cotizacion.bid;
-        _cotizacionAsk = cotizacion.ask;
-        _fechaCotizacion = DateTime.now();
-        _consultandoGuiaOro = false;
-      });
-    } catch (_) {
-      // La guía es informativa; un fallo de red no debe impedir usar la app.
-      if (!mounted) return;
-      setState(() => _consultandoGuiaOro = false);
-    }
-  }
 
   Future<void> _actualizarValores() async {
     _ocultarTecladoTactil();
@@ -1831,7 +1805,6 @@ class _PrincipalPageState
           ),
             ],
           ),
-          _estadoCotizacionOro(),
         ],
       ),
     );
@@ -1877,8 +1850,6 @@ class _PrincipalPageState
             ],
           ),
 
-          _estadoCotizacionOro(),
-
           const SizedBox(
             height: 14,
           ),
@@ -1893,44 +1864,6 @@ class _PrincipalPageState
             ],
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _estadoCotizacionOro() {
-    if (_cotizacionBid == null || _cotizacionAsk == null) {
-      return Padding(
-        padding: const EdgeInsets.only(top: 9),
-        child: Text(
-          _consultandoGuiaOro
-              ? 'GUÍA REFERENCIAL XAU/USD · actualizando cotización…'
-              : 'GUÍA REFERENCIAL XAU/USD · cotización no disponible',
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            color: Color(0xFFE1B757),
-            fontWeight: FontWeight.w600,
-            fontSize: 14,
-          ),
-        ),
-      );
-    }
-
-    final fecha = _fechaCotizacion;
-    final hora = fecha == null
-        ? ''
-        : ' · ${fecha.hour.toString().padLeft(2, '0')}:${fecha.minute.toString().padLeft(2, '0')}';
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 9),
-      child: Text(
-        'COTIZACIÓN ONZA · GoldAPI XAU/USD  •  BID: ${_cotizacionBid!.toStringAsFixed(2)}  ·  '
-        'ASK: ${_cotizacionAsk!.toStringAsFixed(2)}$hora',
-        textAlign: TextAlign.center,
-        style: const TextStyle(
-          color: Color(0xFFE1B757),
-          fontWeight: FontWeight.w600,
-          fontSize: 20,
-        ),
       ),
     );
   }
@@ -2404,6 +2337,7 @@ class _PrincipalPageState
         ),
         child: TextField(
           controller: _celdaTablaController,
+          inputFormatters: [FormateadorDecimalComa()],
           autofocus: true,
           textAlign: TextAlign.center,
           keyboardType: const TextInputType.numberWithOptions(
@@ -4389,7 +4323,7 @@ class _PrincipalPageState
               TextField(
             controller:
                 controller,
-
+            inputFormatters: [FormateadorDecimalComa()],
             onChanged: actualizar
                 ? (_) {
                     setState(() {});
