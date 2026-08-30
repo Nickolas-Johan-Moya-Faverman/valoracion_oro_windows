@@ -2,16 +2,41 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'dart:io';
 import 'dart:convert';
+import 'dart:ffi' hide Size;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:directprint/directprint.dart';
 import 'package:window_manager/window_manager.dart';
 
+typedef _SetThreadExecutionStateNative = Uint32 Function(Uint32);
+typedef _SetThreadExecutionStateDart = int Function(int);
+
+class ImpedirSuspension {
+  static const int esContinuous = 0x80000000;
+  static const int esSystemRequired = 0x00000001;
+  static const int esDisplayRequired = 0x00000002;
+
+  static final _SetThreadExecutionStateDart _setThreadExecutionState =
+      DynamicLibrary.open('kernel32.dll')
+          .lookupFunction<_SetThreadExecutionStateNative,
+              _SetThreadExecutionStateDart>('SetThreadExecutionState');
+
+  static void mantenerPantallaEncendida() {
+    _setThreadExecutionState(
+      esContinuous | esSystemRequired | esDisplayRequired,
+    );
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   await windowManager.ensureInitialized();
+  
+  if (Platform.isWindows) {
+    ImpedirSuspension.mantenerPantallaEncendida();
+  }
 
   const WindowOptions windowOptions = WindowOptions(
     backgroundColor: Color(0xFF0D0A08),
@@ -175,7 +200,9 @@ class _SplashPageState
             );
           },
           child: Image.asset(
-            isPortrait ? 'assets/imagev.jpg' : 'assets/imageh.jpg',
+            widget.mobile
+                ? 'assets/imagevandroid.png'
+                : (isPortrait ? 'assets/imagev.jpg' : 'assets/imageh.jpg'),
             fit: BoxFit.cover,
             width: double.infinity,
             height: double.infinity,
@@ -316,15 +343,32 @@ class _PrincipalPageState
   final ScrollController _operacionesController = ScrollController();
 
   // Modo pensado para registrar una cuenta como una calculadora de mesa.
-  bool _modoCalculadora = false;
-  final List<OperacionCalculadora> _operacionesCalculadora = [];
-  String _entradaCalculadora = '';
-  bool _resultadoCalculadoraConfirmado = false;
-  final ScrollController _historialCalculadoraController =
-      ScrollController();
-  final FocusNode _focoCalculadora = FocusNode(
-    debugLabel: 'calculadora_sin_entrada_de_texto',
-  );
+bool _modoCalculadora = false;
+
+// Operación que se está construyendo actualmente.
+final List<OperacionCalculadora> _operacionesCalculadora = [];
+
+// Historial COMPLETO de lo que el usuario ha digitado.
+// Este historial SOLO se muestra/imprime.
+// JAMÁS se utiliza para calcular.
+final List<OperacionCalculadora> _historialCalculadora = [];
+
+String _entradaCalculadora = '';
+bool _resultadoCalculadoraConfirmado = false;
+
+// Último resultado confirmado con "=".
+double _resultadoAcumuladoCalculadora = 0;
+
+// true mientras el primer término de _operacionesCalculadora sea el
+// resultado del "=" anterior (puente), y no algo tecleado por el usuario.
+bool _bridgeEnOperaciones = false;
+
+final ScrollController _historialCalculadoraController =
+    ScrollController();
+
+final FocusNode _focoCalculadora = FocusNode(
+  debugLabel: 'calculadora_sin_entrada_de_texto',
+);
 
   // ==========================================================
   // CONTROLADOR PARA ADELANTO
@@ -352,11 +396,15 @@ class _PrincipalPageState
   }
 
   List<OperacionCalculadora> get _lineasCalculadora {
-    if (_entradaCalculadora.isEmpty) return _operacionesCalculadora;
+    if (_entradaCalculadora.isEmpty) {
+      return _operacionesCalculadora;
+    }
 
     return [
       ..._operacionesCalculadora,
-      OperacionCalculadora(valor: _numero(_entradaCalculadora)),
+      OperacionCalculadora(
+        valor: _numero(_entradaCalculadora),
+      ),
     ];
   }
 
@@ -364,29 +412,26 @@ class _PrincipalPageState
     return _resumenCalculadora.total;
   }
 
-  /// Evalúa primero multiplicaciones y divisiones. Cada grupo resultante se
-  /// clasifica como compra o adelanto según el signo que lo precede.
-  ({double total, double compras, double adelantos}) get _resumenCalculadora {
-    final lineas = _lineasCalculadora;
-    if (lineas.isEmpty) {
-      return (total: 0, compras: 0, adelantos: 0);
+  double get _resultadoCalculadoraActual {
+    if (_resultadoCalculadoraConfirmado) {
+      return _resultadoAcumuladoCalculadora;
     }
+    if (_operacionesCalculadora.isEmpty && _entradaCalculadora.isEmpty) {
+      return 0;
+    }
+    return _calcularOperacionActual(_lineasCalculadora);
+  }
 
+  double _calcularOperacionActual(List<OperacionCalculadora> lineas) {
+    if (lineas.isEmpty) return 0;
     double total = 0;
-    double compras = 0;
-    double adelantos = 0;
     int index = 0;
-
     while (index < lineas.length) {
       final operadorQuePrecede =
           index == 0 ? '+' : (lineas[index - 1].operador ?? '+');
       double termino = lineas[index].valor;
-
-      // Forma un término completo, por ejemplo 5 * 8 / 2, antes de aplicar
-      // el + o - que lo conecta con el resto de la cuenta.
       while (index < lineas.length - 1 &&
-          (lineas[index].operador == '*' ||
-              lineas[index].operador == '/')) {
+          (lineas[index].operador == '*' || lineas[index].operador == '/')) {
         final siguiente = lineas[index + 1].valor;
         if (lineas[index].operador == '*') {
           termino *= siguiente;
@@ -395,19 +440,34 @@ class _PrincipalPageState
         }
         index++;
       }
-
       if (operadorQuePrecede == '-') {
         total -= termino;
-        adelantos += termino;
       } else {
         total += termino;
-        compras += termino;
       }
-
       index++;
     }
+    return total;
+  }
 
-    return (total: total, compras: compras, adelantos: adelantos);
+  ({double total, double compras, double adelantos})
+      get _resumenCalculadora {
+
+    final total = _resultadoCalculadoraActual;
+
+    if (total >= 0) {
+      return (
+        total: total,
+        compras: total,
+        adelantos: 0,
+      );
+    }
+
+    return (
+      total: total,
+      compras: 0,
+      adelantos: total.abs(),
+    );
   }
 
   // ==========================================================
@@ -688,41 +748,69 @@ class _PrincipalPageState
 
   void _presionarTeclaCalculadora(String tecla) {
     _ocultarTecladoTactil();
+
     setState(() {
+      // ==========================================================
+      // NÚMEROS
+      // ==========================================================
       if ('0123456789'.contains(tecla)) {
         if (_resultadoCalculadoraConfirmado) {
+          // Si después de "=" escribimos un número,
+          // empezamos una cuenta completamente nueva.
           _operacionesCalculadora.clear();
           _entradaCalculadora = '';
           _resultadoCalculadoraConfirmado = false;
+          _resultadoAcumuladoCalculadora = 0;
         }
+
         _entradaCalculadora += tecla;
-      } else if (tecla == ',') {
+      }
+
+      // ==========================================================
+      // COMA DECIMAL
+      // ==========================================================
+      else if (tecla == ',') {
         if (_resultadoCalculadoraConfirmado) {
           _operacionesCalculadora.clear();
           _entradaCalculadora = '';
           _resultadoCalculadoraConfirmado = false;
+          _resultadoAcumuladoCalculadora = 0;
         }
+
         if (!_entradaCalculadora.contains(',')) {
-          _entradaCalculadora += _entradaCalculadora.isEmpty ? '0,' : ',';
+          _entradaCalculadora +=
+              _entradaCalculadora.isEmpty ? '0,' : ',';
         }
-      } else if (tecla == '%') {
+      }
+
+      // ==========================================================
+      // PORCENTAJE
+      // ==========================================================
+      else if (tecla == '%') {
         if (_entradaCalculadora.isNotEmpty) {
-          final operadorAnterior = _operacionesCalculadora.isEmpty
-              ? null
-              : _operacionesCalculadora.last.operador;
-          // En sumas y restas, el porcentaje se calcula sobre el acumulado:
-          // 5 + 3 % pasa a ser 5 + 0,15. Para multiplicar o dividir se usa
-          // el valor decimal habitual (3 % = 0,03).
-          final base = operadorAnterior == '+' || operadorAnterior == '-'
-              ? _totalCalculadora
-              : 1.0;
+          final operadorAnterior =
+              _operacionesCalculadora.isEmpty
+                  ? null
+                  : _operacionesCalculadora.last.operador;
+
+          final base =
+              operadorAnterior == '+' || operadorAnterior == '-'
+                  ? _resultadoCalculadoraActual
+                  : 1.0;
+
           _entradaCalculadora = _formatearNumeroOperacion(
             base * _numero(_entradaCalculadora) / 100,
           );
         }
-      } else if (tecla == 'BORRAR') {
+      }
+
+      // ==========================================================
+      // BORRAR
+      // ==========================================================
+      else if (tecla == 'BORRAR') {
         if (_entradaCalculadora.isNotEmpty) {
-          _entradaCalculadora = _entradaCalculadora.substring(
+          _entradaCalculadora =
+              _entradaCalculadora.substring(
             0,
             _entradaCalculadora.length - 1,
           );
@@ -731,39 +819,163 @@ class _PrincipalPageState
             _operacionesCalculadora.removeLast().valor,
           );
         }
-      } else if (tecla == 'LIMPIAR') {
+      }
+
+      // ==========================================================
+      // LIMPIAR
+      // ==========================================================
+      else if (tecla == 'LIMPIAR') {
         _entradaCalculadora = '';
+
         _operacionesCalculadora.clear();
+
+        _historialCalculadora.clear();
+
         _resultadoCalculadoraConfirmado = false;
-      } else if ('+-*/'.contains(tecla)) {
+
+        _resultadoAcumuladoCalculadora = 0;
+
+        _bridgeEnOperaciones = false;
+      }
+
+      // ==========================================================
+      // OPERADORES
+      // ==========================================================
+      else if ('+-*/'.contains(tecla)) {
+
+        // --------------------------------------------------------
+        // DESPUÉS DE "="
+        // --------------------------------------------------------
         if (_resultadoCalculadoraConfirmado) {
-          // Tras '=', se sigue la cuenta sin perder el historial: el operador
-          // nuevo se asigna al último término ya confirmado en vez de
-          // reemplazar todo por el resultado. Ej.: 5 * 5 = , - 5 = muestra
-          // "5 x 5 - 5" y no "25 - 5", aunque el total sigue siendo 20.
-          if (_operacionesCalculadora.isNotEmpty) {
-            final ultimo = _operacionesCalculadora.removeLast();
-            _operacionesCalculadora.add(
-              OperacionCalculadora(valor: ultimo.valor, operador: tecla),
+
+          // La operación anterior terminó.
+          // El resultado se convierte en el primer número
+          // de la NUEVA operación (esto es solo para calcular).
+          _operacionesCalculadora.clear();
+
+          _operacionesCalculadora.add(
+            OperacionCalculadora(
+              valor: _resultadoAcumuladoCalculadora,
+              operador: tecla,
+            ),
+          );
+
+          // El historial NO debe repetir el resultado acumulado: solo
+          // hay que "pegarle" este operador al último número que ya
+          // estaba mostrado (ej.: "... 5" pasa a ser "... 5 -").
+          if (_historialCalculadora.isNotEmpty) {
+            final ultimoHistorial = _historialCalculadora.removeLast();
+            _historialCalculadora.add(
+              OperacionCalculadora(
+                valor: ultimoHistorial.valor,
+                operador: tecla,
+              ),
             );
           }
+
+          _bridgeEnOperaciones = true;
+
           _entradaCalculadora = '';
+
           _resultadoCalculadoraConfirmado = false;
-        } else if (_entradaCalculadora.isNotEmpty) {
+        }
+
+        // --------------------------------------------------------
+        // OPERACIÓN NORMAL
+        // --------------------------------------------------------
+        else if (_entradaCalculadora.isNotEmpty) {
+
           _operacionesCalculadora.add(
             OperacionCalculadora(
               valor: _numero(_entradaCalculadora),
               operador: tecla,
             ),
           );
+
           _entradaCalculadora = '';
         }
-      } else if (tecla == '=' && _entradaCalculadora.isNotEmpty) {
-        _operacionesCalculadora.add(
-          OperacionCalculadora(valor: _numero(_entradaCalculadora)),
+
+        // --------------------------------------------------------
+        // CAMBIAR OPERADOR
+        // --------------------------------------------------------
+        else if (_operacionesCalculadora.isNotEmpty) {
+
+          final ultimo =
+              _operacionesCalculadora.removeLast();
+
+          _operacionesCalculadora.add(
+            OperacionCalculadora(
+              valor: ultimo.valor,
+              operador: tecla,
+            ),
+          );
+
+          // Si lo único que hay es el puente del resultado anterior, el
+          // historial ya tiene ese operador reflejado: hay que
+          // actualizarlo también (ej.: usuario pasó de "-" a "+").
+          if (_bridgeEnOperaciones &&
+              _operacionesCalculadora.length == 1 &&
+              _historialCalculadora.isNotEmpty) {
+            final ultimoHistorial = _historialCalculadora.removeLast();
+            _historialCalculadora.add(
+              OperacionCalculadora(
+                valor: ultimoHistorial.valor,
+                operador: tecla,
+              ),
+            );
+          }
+        }
+      }
+
+      // ==========================================================
+      // IGUAL
+      // ==========================================================
+      else if (tecla == '=' &&
+          _entradaCalculadora.isNotEmpty) {
+
+        // Construimos SOLO la operación actual (para calcular, esta sí
+        // necesita el puente si existe).
+        final operacionCompleta = [
+          ..._operacionesCalculadora,
+          OperacionCalculadora(
+            valor: _numero(_entradaCalculadora),
+          ),
+        ];
+
+        // ========================================================
+        // GUARDAR EN HISTORIAL
+        //
+        // Si el primer término es el puente del resultado anterior, ya
+        // está reflejado en el historial (lo sincronizamos al pulsar el
+        // operador). Aquí solo agregamos lo que es realmente NUEVO.
+        // ========================================================
+
+        final nuevosParaHistorial =
+            _bridgeEnOperaciones && operacionCompleta.isNotEmpty
+                ? operacionCompleta.skip(1).toList()
+                : operacionCompleta;
+
+        _historialCalculadora.addAll(nuevosParaHistorial);
+
+        // ========================================================
+        // CALCULAR ESTA ETAPA
+        // ========================================================
+
+        final resultado =
+            _calcularOperacionActual(
+          operacionCompleta,
         );
+
+        // Guardamos el resultado.
+        _resultadoAcumuladoCalculadora = resultado;
+
+        // La operación actual termina.
+        _operacionesCalculadora.clear();
+
         _entradaCalculadora = '';
+
         _resultadoCalculadoraConfirmado = true;
+        _bridgeEnOperaciones = false;
       }
     });
 
@@ -857,8 +1069,11 @@ class _PrincipalPageState
         precioController.clear();
         adelantoController.clear();
         _operacionesCalculadora.clear();
+        _historialCalculadora.clear();
         _entradaCalculadora = '';
         _resultadoCalculadoraConfirmado = false;
+        _resultadoAcumuladoCalculadora = 0;
+        _bridgeEnOperaciones = false;
         _leySeleccionada = null;
         _leyParaRegistro = null;
       });
@@ -1764,7 +1979,7 @@ class _PrincipalPageState
             flex: 4,
 
             child: _campo(
-              'COTIZACIÓN ORO',
+              'ONZA TROY',
               'Precio internacional por onza',
               cotizacionController,
             ),
@@ -1972,6 +2187,11 @@ class _PrincipalPageState
       datos.addAll(List<int>.filled(ancho, '='.codeUnitAt(0)));
       datos.add(0x0A);
     }
+    
+    void espacioPequeno() {
+      // ESC J n -> avanza el papel n/180 pulgadas sin imprimir línea nueva.
+      datos.addAll([0x1B, 0x4A, 20]);
+    }
 
     // ----------------------------------------------------------
     // CELDAS DE LA TABLA — una sola línea por fila, con bordes, en 2x2.
@@ -2010,14 +2230,15 @@ class _PrincipalPageState
 
     // 1) Fecha primero, a la derecha.
     textoFecha('$fecha $hora', alineacion: 2);
-
+    espacioPequeno();
     // 2) Onza y tipo de cambio: mismo tamaño que las operaciones (2x2),
     //    sin negrita.
     textoAltoSinNegrita(
-      'ONZA TROY: ${_formatearNumeroOperacion(_numero(cotizacionController.text))} g.',
+      'Cotizacion: ${_formatearNumeroOperacion(_numero(cotizacionController.text))} USD/OzT',
     );
+    espacioPequeno();
     textoAltoSinNegrita(
-      'TIPO CAMBIO: ${_formatearNumeroOperacion(_numero(tipoCambioController.text))} Bs./USD',
+      'Tipo Cambio: ${_formatearNumeroOperacion(_numero(tipoCambioController.text))} BS/USD',
     );
 
     lineaCompleta();
@@ -2255,7 +2476,7 @@ class _PrincipalPageState
 
             child: Center(
               child: Text(
-                'LEY DE ORO',
+                'LEY (PUREZA)',
 
                 style: TextStyle(
                   color:
@@ -3200,8 +3421,13 @@ class _PrincipalPageState
 
   String get _expresionCalculadora {
     final partes = <String>[];
-    for (final operacion in _operacionesCalculadora) {
-      partes.add(_formatearNumeroOperacion(operacion.valor));
+
+    // PRIMERO: historial completo.
+    for (final operacion in _historialCalculadora) {
+      partes.add(
+        _formatearNumeroOperacion(operacion.valor),
+      );
+
       if (operacion.operador != null) {
         partes.add(
           operacion.operador == '*'
@@ -3212,56 +3438,95 @@ class _PrincipalPageState
         );
       }
     }
-    if (_entradaCalculadora.isNotEmpty) {
-      partes.add(_formatearEntradaConMiles(_entradaCalculadora));
+
+    // SEGUNDO: operación que todavía se está escribiendo. Si el primer
+    // término es el puente del resultado anterior, ya está reflejado en
+    // el historial de arriba (PRIMERO), así que se omite aquí.
+    final operacionesVisibles =
+        _bridgeEnOperaciones && _operacionesCalculadora.isNotEmpty
+            ? _operacionesCalculadora.skip(1)
+            : _operacionesCalculadora;
+
+    for (final operacion in operacionesVisibles) {
+      partes.add(
+        _formatearNumeroOperacion(operacion.valor),
+      );
+
+      if (operacion.operador != null) {
+        partes.add(
+          operacion.operador == '*'
+              ? String.fromCharCode(0x00D7)
+              : operacion.operador == '/'
+                  ? String.fromCharCode(0x00F7)
+                  : operacion.operador!,
+        );
+      }
     }
+
+    if (_entradaCalculadora.isNotEmpty) {
+      partes.add(
+        _formatearEntradaConMiles(
+          _entradaCalculadora,
+        ),
+      );
+    }
+
     return partes.join(' ');
   }
 
-  /// A diferencia de _expresionCalculadora (que muestra todo tal cual se
-  /// tecleó), esta va colapsando cada grupo de multiplicación/división ya
-  /// completo a su resultado. Ej.: "5 x 5 - 6" se muestra aquí como "25 - 6".
-  String get _expresionReducida {
-    final lineas = _lineasCalculadora;
-    if (lineas.isEmpty) return '';
+  String _simboloOperador(String? operador) {
+    if (operador == null) return '';
+    if (operador == '*') return String.fromCharCode(0x00D7);
+    if (operador == '/') return String.fromCharCode(0x00F7);
+    return operador;
+  }
 
-    final partes = <String>[];
-    int index = 0;
-    bool esPrimero = true;
-
-    while (index < lineas.length) {
-      final operadorQuePrecede =
-          index == 0 ? '+' : (lineas[index - 1].operador ?? '+');
-      double termino = lineas[index].valor;
-
-      while (index < lineas.length - 1 &&
-          (lineas[index].operador == '*' || lineas[index].operador == '/')) {
-        final siguiente = lineas[index + 1].valor;
-        if (lineas[index].operador == '*') {
-          termino *= siguiente;
-        } else if (siguiente != 0) {
-          termino /= siguiente;
-        }
-        index++;
-      }
-
-      if (!esPrimero) {
-        partes.add(operadorQuePrecede);
-      }
-      partes.add(_formatearNumeroOperacion(termino));
-      esPrimero = false;
-
-      index++;
+  String get _lineaInferiorCalculadora {
+    // Si acabamos de pulsar "=",
+    // mostramos solamente el resultado de esa etapa.
+    if (_resultadoCalculadoraConfirmado) {
+      return _formatearBolivianos(
+        _resultadoAcumuladoCalculadora,
+      );
     }
 
-    return partes.join(' ');
+    final partes = <String>[];
+
+    for (final operacion in _operacionesCalculadora) {
+      partes.add(
+        _formatearNumeroOperacion(
+          operacion.valor,
+        ),
+      );
+
+      final simbolo =
+          _simboloOperador(
+        operacion.operador,
+      );
+
+      if (simbolo.isNotEmpty) {
+        partes.add(simbolo);
+      }
+    }
+
+    if (_entradaCalculadora.isNotEmpty) {
+      partes.add(
+        _formatearEntradaConMiles(
+          _entradaCalculadora,
+        ),
+      );
+    }
+
+    return partes.isEmpty
+        ? '0'
+        : partes.join(' ');
   }
 
   Widget _pantallaCalculadora() {
     final expresion = _expresionCalculadora;
     final valorPantalla = _resultadoCalculadoraConfirmado
         ? _formatearBolivianos(_totalCalculadora)
-        : (_expresionReducida.isEmpty ? '0' : _expresionReducida);
+        : _lineaInferiorCalculadora;
 
     return Container(
       constraints: const BoxConstraints(minHeight: 124),
@@ -3341,55 +3606,6 @@ class _PrincipalPageState
           ),
         ],
       ),
-    );
-  }
-
-  Widget _historialCalculadora() {
-    final lineas = _lineasCalculadora;
-
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF211712),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0x3DD4AF37)),
-      ),
-      child: lineas.isEmpty
-          ? const Center(
-              child: Text(
-                'Escriba un numero y pulse una operacion',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white54, fontSize: 17),
-              ),
-            )
-          : ListView.builder(
-              controller: _historialCalculadoraController,
-              padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 14),
-              itemCount: lineas.length,
-              itemBuilder: (context, index) {
-                final linea = lineas[index];
-                /* final simbolo = switch (linea.operador) {
-                  '*' => 'Ã—',
-                  '/' => 'Ã·',
-                  _ => linea.operador ?? '',
-                }; */
-                final simbolo =
-                    index == lineas.length - 1 && linea.operador == null
-                        ? '='
-                        : linea.operador == '*'
-                            ? 'x'
-                            : linea.operador ?? '';
-
-                return Text(
-                  '${_formatearNumeroOperacion(linea.valor)} $simbolo',
-                  textAlign: TextAlign.right,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 22,
-                    height: 1.35,
-                  ),
-                );
-              },
-            ),
     );
   }
 
@@ -3954,7 +4170,7 @@ class _PrincipalPageState
 
   Future<void> _imprimirRecibo() async {
     const imprimirCalculadora = true;
-    final lineasCalculadora = _lineasCalculadora;
+    final lineasCalculadora = _historialCalculadora;
 
     if (!_resultadoCalculadoraConfirmado || lineasCalculadora.isEmpty) {
       if (!mounted) return;
@@ -4099,6 +4315,13 @@ class _PrincipalPageState
       datos.add(0x0A);
     }
 
+    void espacioPequeno() {
+      // ESC J n -> avanza el papel n/180 pulgadas sin imprimir línea nueva.
+      // Un salto de línea completo dejaría un hueco grande porque el texto
+      // está en tamaño doble; esto es un espacio chico y controlado.
+      datos.addAll([0x1B, 0x4A, 20]);
+    }
+
     // Izquierda + derecha en tamaño "alto" (más legible) sin tocar el
     // ancho, así el padding de columnas sigue siendo válido.
     void operacionDerecha(String izquierda, String derecha,
@@ -4149,13 +4372,6 @@ class _PrincipalPageState
     lineaCompleta();
     textoFecha('FECHA: $fecha $hora');
 
-    // ----------------------------------------------------------
-    // OPERACIONES
-    // No fijamos interlineado manual (el ESC 3 60 que tenías antes):
-    // eso dejaba huecos enormes cuando el texto era más chico que ese
-    // interlineado fijo. La impresora ajusta sola el alto de línea al
-    // tamaño de fuente activo.
-    // ----------------------------------------------------------
     if (imprimirCalculadora) {
       for (int index = 0; index < lineasCalculadora.length; index++) {
         final linea = lineasCalculadora[index];
@@ -4174,6 +4390,7 @@ class _PrincipalPageState
           };
           operacionDerecha('', '$simbolo $numeroTexto');
         }
+        espacioPequeno();
       }
     }
 
@@ -4286,23 +4503,27 @@ class _PrincipalPageState
           CrossAxisAlignment.start,
 
       children: [
-        Text(
-          titulo,
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            titulo,
+            maxLines: 1,
+            style:
+                TextStyle(
+              color:
+                  const Color(
+                0xFFD4AF37,
+              ),
 
-          style:
-              TextStyle(
-            color:
-                const Color(
-              0xFFD4AF37,
+              fontWeight:
+                  FontWeight.bold,
+
+              fontSize:
+                  compacto
+                      ? 16
+                      : 20,
             ),
-
-            fontWeight:
-                FontWeight.bold,
-
-            fontSize:
-                compacto
-                    ? 16
-                    : 20,
           ),
         ),
 

@@ -35,6 +35,7 @@ dependencies:
   directprint: ^1.0.3
   window_manager: ^0.5.2
   http: ^1.6.0
+  ffi: ^2.1.0
 
 dev_dependencies:
   flutter_test:
@@ -64,6 +65,7 @@ flutter:
     - assets/imageh.jpg
     - assets/imagev.jpg
     - assets/app_icon.png
+    - assets/imagevandroid.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:
@@ -98,6 +100,6 @@ flutter:
 
 flutter_launcher_icons:
   android: true
+  image_path: "assets/icono_app_android.png"
   windows:
-    generate: true
-  image_path: "assets/app_icon.png"
+    generate: false
