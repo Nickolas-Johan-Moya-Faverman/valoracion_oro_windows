@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:directprint/directprint.dart';
 import 'package:window_manager/window_manager.dart';
+import 'package:excel/excel.dart' hide Border, TextSpan;
 
 typedef _SetThreadExecutionStateNative = Uint32 Function(Uint32);
 typedef _SetThreadExecutionStateDart = int Function(int);
@@ -241,6 +242,20 @@ class OperacionCalculadora {
   });
 }
 
+class _EstadoCalculadora {
+  final List<OperacionCalculadora> operaciones;
+  final List<List<OperacionCalculadora>> pila;
+  final List<String> tokens;
+  final String entrada;
+
+  _EstadoCalculadora({
+    required this.operaciones,
+    required this.pila,
+    required this.tokens,
+    required this.entrada,
+  });
+}
+
 // ============================================================
 // PRINCIPAL
 // ============================================================
@@ -343,32 +358,71 @@ class _PrincipalPageState
   final ScrollController _operacionesController = ScrollController();
 
   // Modo pensado para registrar una cuenta como una calculadora de mesa.
-bool _modoCalculadora = false;
+  bool _modoCalculadora = false;
 
-// Operación que se está construyendo actualmente.
-final List<OperacionCalculadora> _operacionesCalculadora = [];
+  // Operación que se está construyendo actualmente.
+  final List<OperacionCalculadora> _operacionesCalculadora = [];
 
-// Historial COMPLETO de lo que el usuario ha digitado.
-// Este historial SOLO se muestra/imprime.
-// JAMÁS se utiliza para calcular.
-final List<OperacionCalculadora> _historialCalculadora = [];
+  // Historial COMPLETO de lo que el usuario ha digitado.
+  // Este historial SOLO se muestra/imprime.
+  // JAMÁS se utiliza para calcular.
+  final List<OperacionCalculadora> _historialCalculadora = [];
 
-String _entradaCalculadora = '';
-bool _resultadoCalculadoraConfirmado = false;
+  String _entradaCalculadora = '';
+  bool _resultadoCalculadoraConfirmado = false;
 
-// Último resultado confirmado con "=".
-double _resultadoAcumuladoCalculadora = 0;
+  // Último resultado confirmado con "=".
+  double _resultadoAcumuladoCalculadora = 0;
 
-// true mientras el primer término de _operacionesCalculadora sea el
-// resultado del "=" anterior (puente), y no algo tecleado por el usuario.
-bool _bridgeEnOperaciones = false;
+  // true mientras el primer término de _operacionesCalculadora sea el
+  // resultado del "=" anterior (puente), y no algo tecleado por el usuario.
+  bool _bridgeEnOperaciones = false;
 
-final ScrollController _historialCalculadoraController =
-    ScrollController();
 
-final FocusNode _focoCalculadora = FocusNode(
-  debugLabel: 'calculadora_sin_entrada_de_texto',
-);
+  // Pila de operaciones acumuladas antes de cada paréntesis abierto (soporta
+  // paréntesis anidados). Al cerrar un paréntesis, su contenido se calcula
+  // de inmediato y el resultado se agrega como un solo número al nivel de
+  // afuera — por eso nunca llega un paréntesis "vivo" a _historialCalculadora
+  // ni a la impresión.
+  final List<List<OperacionCalculadora>> _pilaOperacionesCalculadora = [];
+
+  // Tokens SOLO para mostrar la línea de historial (línea 1): números,
+  // operadores y paréntesis, en el orden exacto en que se tecleraron. Nunca
+  // se usa para calcular ni para imprimir.
+  final List<String> _tokensVisuales = [];
+
+  // Fotos del estado, tomadas justo antes de cada operador o paréntesis.
+  // BORRAR usa la última foto para deshacer exactamente esa acción.
+  final List<_EstadoCalculadora> _historialDeshacer = [];
+
+  void _guardarEstadoParaDeshacer() {
+    _historialDeshacer.add(
+      _EstadoCalculadora(
+        operaciones: List<OperacionCalculadora>.from(_operacionesCalculadora),
+        pila: _pilaOperacionesCalculadora
+            .map((lista) => List<OperacionCalculadora>.from(lista))
+            .toList(),
+        tokens: List<String>.from(_tokensVisuales),
+        entrada: _entradaCalculadora,
+      ),
+    );
+  }
+
+  // Marca desde qué posición de _tokensVisuales empieza el tramo aún NO
+  // confirmado con "=" (para la línea 2, que muestra ese tramo literal).
+  int _inicioTokensSegmentoActual = 0;
+
+  // Cuando se pulsa un operador justo después de "=", el resultado anterior
+  // se usa como puente pero no queda como token propio; se guarda aquí para
+  // mostrarlo al inicio de la línea 2.
+  double? _bridgeValorMostrado;
+
+  final ScrollController _historialCalculadoraController =
+      ScrollController();
+
+  final FocusNode _focoCalculadora = FocusNode(
+    debugLabel: 'calculadora_sin_entrada_de_texto',
+  );
 
   // ==========================================================
   // CONTROLADOR PARA ADELANTO
@@ -424,32 +478,33 @@ final FocusNode _focoCalculadora = FocusNode(
 
   double _calcularOperacionActual(List<OperacionCalculadora> lineas) {
     if (lineas.isEmpty) return 0;
-    double total = 0;
-    int index = 0;
-    while (index < lineas.length) {
-      final operadorQuePrecede =
-          index == 0 ? '+' : (lineas[index - 1].operador ?? '+');
-      double termino = lineas[index].valor;
-      while (index < lineas.length - 1 &&
-          (lineas[index].operador == '*' || lineas[index].operador == '/')) {
-        final siguiente = lineas[index + 1].valor;
-        if (lineas[index].operador == '*') {
-          termino *= siguiente;
-        } else if (siguiente != 0) {
-          termino /= siguiente;
-        }
-        index++;
+
+    double total = lineas.first.valor;
+
+    for (int i = 0; i < lineas.length - 1; i++) {
+      final operador = lineas[i].operador ?? '+';
+      final siguiente = lineas[i + 1].valor;
+
+      switch (operador) {
+        case '+':
+          total += siguiente;
+          break;
+        case '-':
+          total -= siguiente;
+          break;
+        case '*':
+          total *= siguiente;
+          break;
+        case '/':
+          if (siguiente != 0) total /= siguiente;
+          break;
       }
-      if (operadorQuePrecede == '-') {
-        total -= termino;
-      } else {
-        total += termino;
-      }
-      index++;
     }
+
     return total;
   }
 
+  
   ({double total, double compras, double adelantos})
       get _resumenCalculadora {
 
@@ -546,6 +601,13 @@ final FocusNode _focoCalculadora = FocusNode(
     return double.tryParse(limpio) ?? 0;
   }
 
+  // Usa los mismos tokens visuales de la línea 1 (números, operadores y
+  // paréntesis exactamente como se tecleraron), así el paréntesis SÍ
+  // aparece en la base de datos, en vez del historial ya resuelto.
+  String _formatearOperacionesTexto() {
+    return _tokensVisuales.isEmpty ? '-' : _tokensVisuales.join(' ');
+  }
+
   Future<bool> _guardarRegistroExcel() async {
     try {
       final usuario = Platform.environment['USERPROFILE'];
@@ -560,47 +622,67 @@ final FocusNode _focoCalculadora = FocusNode(
       await carpetaRegistros.create(recursive: true);
 
       final archivo = File(
-        '${carpetaRegistros.path}${Platform.pathSeparator}base_datos_recibos.csv',
+        '${carpetaRegistros.path}${Platform.pathSeparator}base_datos_scorpgold.xlsx',
       );
-      final esNuevo = !await archivo.exists();
+
+      late Excel excel;
+      if (await archivo.exists()) {
+        excel = Excel.decodeBytes(await archivo.readAsBytes());
+      } else {
+        excel = Excel.createExcel();
+      }
+
+      const nombreHoja = 'Recibos';
+      if (!excel.tables.containsKey(nombreHoja)) {
+        final hojaActual = excel.getDefaultSheet();
+        if (hojaActual != null) {
+          excel.rename(hojaActual, nombreHoja);
+        }
+      }
+      final hoja = excel[nombreHoja];
+
+      if (hoja.maxRows == 0) {
+        hoja.appendRow([
+          TextCellValue('Fecha'),
+          TextCellValue('Hora'),
+          TextCellValue('Onza (USD)'),
+          TextCellValue('Tipo de cambio (Bs)'),
+          TextCellValue('Operaciones'),
+          TextCellValue('Total recibo (Bs)'),
+        ]);
+      }
+
       final ahora = DateTime.now();
       final fecha =
           '${ahora.day.toString().padLeft(2, '0')}/${ahora.month.toString().padLeft(2, '0')}/${ahora.year}';
       final hora =
           '${ahora.hour.toString().padLeft(2, '0')}:${ahora.minute.toString().padLeft(2, '0')}';
-      final total = _modoCalculadora ? _totalCalculadora : _saldoCuenta;
-      final onzaUsada = _formatearNumeroOperacion(_cotizacionAplicada);
-      final tipoCambioUsado =
-          _formatearNumeroOperacion(_tipoCambioAplicado);
-      double compras = 0;
-      double adelantos = 0;
 
-      if (esNuevo) {
-        await archivo.writeAsString(
-          '\uFEFFFecha;Hora;Modo;Onza (USD);Tipo de cambio (Bs);Compras (Bs);Adelantos (Bs);Total recibo (Bs)\r\n',
-          flush: true,
-        );
-      }
+      final total = _totalCalculadora < 0 ? 0.0 : _totalCalculadora;
 
-      if (_modoCalculadora) {
-        final resumen = _resumenCalculadora;
-        compras = resumen.compras;
-        adelantos = resumen.adelantos;
-      } else {
-        for (final operacion in _operaciones) {
-          if (operacion.tipo == 'COMPRA') {
-            compras += operacion.importe;
-          } else if (operacion.tipo == 'ADELANTO') {
-            adelantos += operacion.importe;
-          }
-        }
-      }
+      final onzaUsada = _cotizacionAplicada <= 0
+          ? 'Sin valor'
+          : _formatearNumeroOperacion(_cotizacionAplicada);
 
-      await archivo.writeAsString(
-        '$fecha;$hora;${_modoCalculadora ? 'CALCULADORA' : 'NORMAL'};$onzaUsada;$tipoCambioUsado;${_formatearBolivianos(compras)};${_formatearBolivianos(adelantos)};${_formatearBolivianos(total)}\r\n',
-        mode: FileMode.append,
-        flush: true,
-      );
+      final tipoCambioUsado = _tipoCambioAplicado <= 0
+          ? 'Sin valor'
+          : _formatearNumeroOperacion(_tipoCambioAplicado);
+
+      final operacionesTexto = _formatearOperacionesTexto();
+
+      hoja.appendRow([
+        TextCellValue(fecha),
+        TextCellValue(hora),
+        TextCellValue(onzaUsada),
+        TextCellValue(tipoCambioUsado),
+        TextCellValue(operacionesTexto),
+        TextCellValue(_formatearBolivianos(total)),
+      ]);
+
+      final bytesGuardar = excel.save();
+      if (bytesGuardar == null) return false;
+
+      await archivo.writeAsBytes(bytesGuardar, flush: true);
       return true;
     } catch (_) {
       return false;
@@ -755,12 +837,14 @@ final FocusNode _focoCalculadora = FocusNode(
       // ==========================================================
       if ('0123456789'.contains(tecla)) {
         if (_resultadoCalculadoraConfirmado) {
-          // Si después de "=" escribimos un número,
-          // empezamos una cuenta completamente nueva.
           _operacionesCalculadora.clear();
           _entradaCalculadora = '';
           _resultadoCalculadoraConfirmado = false;
           _resultadoAcumuladoCalculadora = 0;
+          _tokensVisuales.clear();
+          _pilaOperacionesCalculadora.clear();
+          _inicioTokensSegmentoActual = 0;
+          _bridgeValorMostrado = null;
         }
 
         _entradaCalculadora += tecla;
@@ -775,6 +859,10 @@ final FocusNode _focoCalculadora = FocusNode(
           _entradaCalculadora = '';
           _resultadoCalculadoraConfirmado = false;
           _resultadoAcumuladoCalculadora = 0;
+          _tokensVisuales.clear();
+          _pilaOperacionesCalculadora.clear();
+          _inicioTokensSegmentoActual = 0;
+          _bridgeValorMostrado = null;
         }
 
         if (!_entradaCalculadora.contains(',')) {
@@ -805,6 +893,52 @@ final FocusNode _focoCalculadora = FocusNode(
       }
 
       // ==========================================================
+      // ABRIR PARÉNTESIS
+      // ==========================================================
+      else if (tecla == '(') {
+        _guardarEstadoParaDeshacer();
+        _pilaOperacionesCalculadora.add(
+          List<OperacionCalculadora>.from(_operacionesCalculadora),
+        );
+        _operacionesCalculadora.clear();
+        _entradaCalculadora = '';
+
+        _tokensVisuales.add('(');
+      }
+
+      // ==========================================================
+      // CERRAR PARÉNTESIS
+      // ==========================================================
+      else if (tecla == ')') {
+        if (_pilaOperacionesCalculadora.isNotEmpty) {
+          _guardarEstadoParaDeshacer();
+          if (_entradaCalculadora.isNotEmpty) {
+            _tokensVisuales.add(
+              _formatearEntradaConMiles(_entradaCalculadora),
+            );
+          }
+
+          final contenido = _lineasCalculadora;
+          final valorInterno = _calcularOperacionActual(contenido);
+
+          final operacionesExternas =
+              _pilaOperacionesCalculadora.removeLast();
+
+          operacionesExternas.add(
+            OperacionCalculadora(valor: valorInterno),
+          );
+
+          _operacionesCalculadora
+            ..clear()
+            ..addAll(operacionesExternas);
+
+          _entradaCalculadora = '';
+
+          _tokensVisuales.add(')');
+        }
+      }
+
+      // ==========================================================
       // BORRAR
       // ==========================================================
       else if (tecla == 'BORRAR') {
@@ -814,10 +948,18 @@ final FocusNode _focoCalculadora = FocusNode(
             0,
             _entradaCalculadora.length - 1,
           );
-        } else if (_operacionesCalculadora.isNotEmpty) {
-          _entradaCalculadora = _formatearNumeroOperacion(
-            _operacionesCalculadora.removeLast().valor,
-          );
+        } else if (_historialDeshacer.isNotEmpty) {
+          final anterior = _historialDeshacer.removeLast();
+          _operacionesCalculadora
+            ..clear()
+            ..addAll(anterior.operaciones);
+          _pilaOperacionesCalculadora
+            ..clear()
+            ..addAll(anterior.pila);
+          _tokensVisuales
+            ..clear()
+            ..addAll(anterior.tokens);
+          _entradaCalculadora = anterior.entrada;
         }
       }
 
@@ -826,16 +968,16 @@ final FocusNode _focoCalculadora = FocusNode(
       // ==========================================================
       else if (tecla == 'LIMPIAR') {
         _entradaCalculadora = '';
-
         _operacionesCalculadora.clear();
-
         _historialCalculadora.clear();
-
         _resultadoCalculadoraConfirmado = false;
-
         _resultadoAcumuladoCalculadora = 0;
-
         _bridgeEnOperaciones = false;
+        _tokensVisuales.clear();
+        _pilaOperacionesCalculadora.clear();
+        _historialDeshacer.clear();
+        _inicioTokensSegmentoActual = 0;
+        _bridgeValorMostrado = null;
       }
 
       // ==========================================================
@@ -847,10 +989,6 @@ final FocusNode _focoCalculadora = FocusNode(
         // DESPUÉS DE "="
         // --------------------------------------------------------
         if (_resultadoCalculadoraConfirmado) {
-
-          // La operación anterior terminó.
-          // El resultado se convierte en el primer número
-          // de la NUEVA operación (esto es solo para calcular).
           _operacionesCalculadora.clear();
 
           _operacionesCalculadora.add(
@@ -860,9 +998,6 @@ final FocusNode _focoCalculadora = FocusNode(
             ),
           );
 
-          // El historial NO debe repetir el resultado acumulado: solo
-          // hay que "pegarle" este operador al último número que ya
-          // estaba mostrado (ej.: "... 5" pasa a ser "... 5 -").
           if (_historialCalculadora.isNotEmpty) {
             final ultimoHistorial = _historialCalculadora.removeLast();
             _historialCalculadora.add(
@@ -873,10 +1008,11 @@ final FocusNode _focoCalculadora = FocusNode(
             );
           }
 
+          _tokensVisuales.add(_simboloOperador(tecla));
+
           _bridgeEnOperaciones = true;
-
+          _bridgeValorMostrado = _resultadoAcumuladoCalculadora;
           _entradaCalculadora = '';
-
           _resultadoCalculadoraConfirmado = false;
         }
 
@@ -884,6 +1020,11 @@ final FocusNode _focoCalculadora = FocusNode(
         // OPERACIÓN NORMAL
         // --------------------------------------------------------
         else if (_entradaCalculadora.isNotEmpty) {
+          _guardarEstadoParaDeshacer();
+          _tokensVisuales.add(
+            _formatearEntradaConMiles(_entradaCalculadora),
+          );
+          _tokensVisuales.add(_simboloOperador(tecla));
 
           _operacionesCalculadora.add(
             OperacionCalculadora(
@@ -896,12 +1037,11 @@ final FocusNode _focoCalculadora = FocusNode(
         }
 
         // --------------------------------------------------------
-        // CAMBIAR OPERADOR
+        // CAMBIAR OPERADOR o CONTINUAR TRAS UN PARÉNTESIS
         // --------------------------------------------------------
         else if (_operacionesCalculadora.isNotEmpty) {
-
-          final ultimo =
-              _operacionesCalculadora.removeLast();
+          final ultimo = _operacionesCalculadora.removeLast();
+          final estabaCerrandoParentesis = ultimo.operador == null;
 
           _operacionesCalculadora.add(
             OperacionCalculadora(
@@ -910,9 +1050,13 @@ final FocusNode _focoCalculadora = FocusNode(
             ),
           );
 
-          // Si lo único que hay es el puente del resultado anterior, el
-          // historial ya tiene ese operador reflejado: hay que
-          // actualizarlo también (ej.: usuario pasó de "-" a "+").
+          if (estabaCerrandoParentesis) {
+            _tokensVisuales.add(_simboloOperador(tecla));
+          } else if (_tokensVisuales.isNotEmpty) {
+            _tokensVisuales[_tokensVisuales.length - 1] =
+                _simboloOperador(tecla);
+          }
+
           if (_bridgeEnOperaciones &&
               _operacionesCalculadora.length == 1 &&
               _historialCalculadora.isNotEmpty) {
@@ -931,24 +1075,38 @@ final FocusNode _focoCalculadora = FocusNode(
       // IGUAL
       // ==========================================================
       else if (tecla == '=' &&
-          _entradaCalculadora.isNotEmpty) {
+          (_entradaCalculadora.isNotEmpty ||
+              (_operacionesCalculadora.isNotEmpty &&
+                  _operacionesCalculadora.last.operador == null))) {
 
-        // Construimos SOLO la operación actual (para calcular, esta sí
-        // necesita el puente si existe).
-        final operacionCompleta = [
-          ..._operacionesCalculadora,
-          OperacionCalculadora(
-            valor: _numero(_entradaCalculadora),
-          ),
-        ];
+        // Cierra automáticamente paréntesis que quedaron sin cerrar.
+        while (_pilaOperacionesCalculadora.isNotEmpty) {
+          if (_entradaCalculadora.isNotEmpty) {
+            _tokensVisuales.add(
+              _formatearEntradaConMiles(_entradaCalculadora),
+            );
+          }
+          final contenido = _lineasCalculadora;
+          final valorInterno = _calcularOperacionActual(contenido);
+          final operacionesExternas =
+              _pilaOperacionesCalculadora.removeLast();
+          operacionesExternas.add(
+            OperacionCalculadora(valor: valorInterno),
+          );
+          _operacionesCalculadora
+            ..clear()
+            ..addAll(operacionesExternas);
+          _entradaCalculadora = '';
+          _tokensVisuales.add(')');
+        }
 
-        // ========================================================
-        // GUARDAR EN HISTORIAL
-        //
-        // Si el primer término es el puente del resultado anterior, ya
-        // está reflejado en el historial (lo sincronizamos al pulsar el
-        // operador). Aquí solo agregamos lo que es realmente NUEVO.
-        // ========================================================
+        if (_entradaCalculadora.isNotEmpty) {
+          _tokensVisuales.add(
+            _formatearEntradaConMiles(_entradaCalculadora),
+          );
+        }
+
+        final operacionCompleta = _lineasCalculadora;
 
         final nuevosParaHistorial =
             _bridgeEnOperaciones && operacionCompleta.isNotEmpty
@@ -957,25 +1115,18 @@ final FocusNode _focoCalculadora = FocusNode(
 
         _historialCalculadora.addAll(nuevosParaHistorial);
 
-        // ========================================================
-        // CALCULAR ESTA ETAPA
-        // ========================================================
+        final resultado = _calcularOperacionActual(operacionCompleta);
 
-        final resultado =
-            _calcularOperacionActual(
-          operacionCompleta,
-        );
-
-        // Guardamos el resultado.
         _resultadoAcumuladoCalculadora = resultado;
 
-        // La operación actual termina.
         _operacionesCalculadora.clear();
-
         _entradaCalculadora = '';
 
         _resultadoCalculadoraConfirmado = true;
         _bridgeEnOperaciones = false;
+
+        _inicioTokensSegmentoActual = _tokensVisuales.length;
+        _bridgeValorMostrado = null;
       }
     });
 
@@ -998,7 +1149,10 @@ final FocusNode _focoCalculadora = FocusNode(
     _ocultarTecladoTactil();
     if (_operaciones.isEmpty &&
         _operacionesCalculadora.isEmpty &&
-        _entradaCalculadora.isEmpty) {
+        _entradaCalculadora.isEmpty &&
+        _historialCalculadora.isEmpty &&
+        _tokensVisuales.isEmpty &&
+        !_resultadoCalculadoraConfirmado) {
       return;
     }
 
@@ -1074,6 +1228,11 @@ final FocusNode _focoCalculadora = FocusNode(
         _resultadoCalculadoraConfirmado = false;
         _resultadoAcumuladoCalculadora = 0;
         _bridgeEnOperaciones = false;
+        _tokensVisuales.clear();
+        _pilaOperacionesCalculadora.clear();
+        _historialDeshacer.clear();
+        _inicioTokensSegmentoActual = 0;
+        _bridgeValorMostrado = null;
         _leySeleccionada = null;
         _leyParaRegistro = null;
       });
@@ -2252,7 +2411,8 @@ final FocusNode _focoCalculadora = FocusNode(
 
     for (int index = 0; index < leyes.length; index++) {
       final ley = leyes[index];
-      if (ley < 80) break;
+      if (ley > 97) continue;
+      if (ley < 77) break;
 
       final calculado = calcularResultado(ley);
       final precio = _preciosBaseEditados[index] ?? calculado;
@@ -2475,17 +2635,16 @@ final FocusNode _focoCalculadora = FocusNode(
             flex: 1,
 
             child: Center(
-              child: Text(
-                'LEY (PUREZA)',
-
-                style: TextStyle(
-                  color:
-                      Colors.black,
-
-                  fontWeight:
-                      FontWeight.w900,
-
-                  fontSize: 20,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  'LEY (PUREZA)',
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: Colors.black,
+                    fontWeight: FontWeight.w900,
+                    fontSize: 20,
+                  ),
                 ),
               ),
             ),
@@ -3420,55 +3579,10 @@ final FocusNode _focoCalculadora = FocusNode(
   }
 
   String get _expresionCalculadora {
-    final partes = <String>[];
-
-    // PRIMERO: historial completo.
-    for (final operacion in _historialCalculadora) {
-      partes.add(
-        _formatearNumeroOperacion(operacion.valor),
-      );
-
-      if (operacion.operador != null) {
-        partes.add(
-          operacion.operador == '*'
-              ? String.fromCharCode(0x00D7)
-              : operacion.operador == '/'
-                  ? String.fromCharCode(0x00F7)
-                  : operacion.operador!,
-        );
-      }
-    }
-
-    // SEGUNDO: operación que todavía se está escribiendo. Si el primer
-    // término es el puente del resultado anterior, ya está reflejado en
-    // el historial de arriba (PRIMERO), así que se omite aquí.
-    final operacionesVisibles =
-        _bridgeEnOperaciones && _operacionesCalculadora.isNotEmpty
-            ? _operacionesCalculadora.skip(1)
-            : _operacionesCalculadora;
-
-    for (final operacion in operacionesVisibles) {
-      partes.add(
-        _formatearNumeroOperacion(operacion.valor),
-      );
-
-      if (operacion.operador != null) {
-        partes.add(
-          operacion.operador == '*'
-              ? String.fromCharCode(0x00D7)
-              : operacion.operador == '/'
-                  ? String.fromCharCode(0x00F7)
-                  : operacion.operador!,
-        );
-      }
-    }
+    final partes = <String>[..._tokensVisuales];
 
     if (_entradaCalculadora.isNotEmpty) {
-      partes.add(
-        _formatearEntradaConMiles(
-          _entradaCalculadora,
-        ),
-      );
+      partes.add(_formatearEntradaConMiles(_entradaCalculadora));
     }
 
     return partes.join(' ');
@@ -3482,44 +3596,26 @@ final FocusNode _focoCalculadora = FocusNode(
   }
 
   String get _lineaInferiorCalculadora {
-    // Si acabamos de pulsar "=",
-    // mostramos solamente el resultado de esa etapa.
     if (_resultadoCalculadoraConfirmado) {
-      return _formatearBolivianos(
-        _resultadoAcumuladoCalculadora,
-      );
+      return _formatearBolivianos(_resultadoAcumuladoCalculadora);
     }
+
+    final tokensSegmento =
+        _tokensVisuales.skip(_inicioTokensSegmentoActual).toList();
 
     final partes = <String>[];
 
-    for (final operacion in _operacionesCalculadora) {
-      partes.add(
-        _formatearNumeroOperacion(
-          operacion.valor,
-        ),
-      );
-
-      final simbolo =
-          _simboloOperador(
-        operacion.operador,
-      );
-
-      if (simbolo.isNotEmpty) {
-        partes.add(simbolo);
-      }
+    if (_bridgeValorMostrado != null) {
+      partes.add(_formatearNumeroOperacion(_bridgeValorMostrado!));
     }
+
+    partes.addAll(tokensSegmento);
 
     if (_entradaCalculadora.isNotEmpty) {
-      partes.add(
-        _formatearEntradaConMiles(
-          _entradaCalculadora,
-        ),
-      );
+      partes.add(_formatearEntradaConMiles(_entradaCalculadora));
     }
 
-    return partes.isEmpty
-        ? '0'
-        : partes.join(' ');
+    return partes.isEmpty ? '0' : partes.join(' ');
   }
 
   Widget _pantallaCalculadora() {
@@ -3615,7 +3711,7 @@ final FocusNode _focoCalculadora = FocusNode(
       ['4', '5', '6', '*'],
       ['1', '2', '3', '-'],
       ['%', '0', ',', '+'],
-      ['LIMPIAR', 'BORRAR', '='],
+      ['LIMPIAR', 'BORRAR', '(', ')', '='],
     ];
 
     return Column(
@@ -3626,10 +3722,13 @@ final FocusNode _focoCalculadora = FocusNode(
             child: Row(
               children: fila.map((tecla) {
                 final esIgual = tecla == '=';
-                final esAccion = tecla == 'LIMPIAR' || tecla == 'BORRAR';
-                final esOperacion = '/%*+-'.contains(tecla);
+                final esLimpiar = tecla == 'LIMPIAR';
+                final esBorrar = tecla == 'BORRAR';
+                final esAccion = esLimpiar || esBorrar;
+                final esParentesis = tecla == '(' || tecla == ')';
+                final esOperacion = '/%*+-'.contains(tecla) || esParentesis;
                 return Expanded(
-                  flex: esIgual ? 3 : 1,
+                  flex: esIgual ? 2 : 1,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 2),
                     child: SizedBox(
@@ -3641,13 +3740,15 @@ final FocusNode _focoCalculadora = FocusNode(
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           backgroundColor: esIgual
                               ? const Color(0xFFB4944D)
-                              : esAccion
+                              : esLimpiar
                                   ? const Color(0xFF6A3028)
-                                  : tecla == ','
-                                      ? const Color(0xFF3B3F45)
-                                      : esOperacion
-                                          ? const Color(0xFF243F55)
-                                          : const Color(0xFF252B31),
+                                  : esBorrar
+                                      ? const Color(0xFF1F5D6E)
+                                      : tecla == ','
+                                          ? const Color(0xFF3B3F45)
+                                          : esOperacion
+                                              ? const Color(0xFF243F55)
+                                              : const Color(0xFF252B31),
                           foregroundColor: esIgual
                               ? const Color(0xFF17191D)
                               : esOperacion
@@ -4373,24 +4474,59 @@ final FocusNode _focoCalculadora = FocusNode(
     textoFecha('FECHA: $fecha $hora');
 
     if (imprimirCalculadora) {
-      for (int index = 0; index < lineasCalculadora.length; index++) {
-        final linea = lineasCalculadora[index];
-        final numeroTexto = _formatearNumeroOperacion(linea.valor);
+      bool esTokenOperador(String token) {
+        return token == '+' ||
+            token == '-' ||
+            token == String.fromCharCode(0x00D7) ||
+            token == String.fromCharCode(0x00F7);
+      }
 
-        if (index == 0) {
-          operacionDerecha('', numeroTexto);
-        } else {
-          final operadorAnterior = lineasCalculadora[index - 1].operador;
-          final simbolo = switch (operadorAnterior) {
-            '*' => 'x',
-            '/' => String.fromCharCode(0xF6),
-            '+' => '+',
-            '-' => '-',
-            _ => '',
-          };
-          operacionDerecha('', '$simbolo $numeroTexto');
+      String tokenParaImpresion(String operador) {
+        if (operador == String.fromCharCode(0x00D7)) return 'x';
+        if (operador == String.fromCharCode(0x00F7)) {
+          return String.fromCharCode(0xF6);
         }
+        return operador;
+      }
+
+      final tokens = _tokensVisuales;
+      String prefijoParentesis = '';
+      String? operadorPendiente;
+      int idx = 0;
+
+      while (idx < tokens.length) {
+        final token = tokens[idx];
+
+        if (token == '(') {
+          prefijoParentesis += '(';
+          idx++;
+          continue;
+        }
+
+        if (esTokenOperador(token)) {
+          operadorPendiente = token;
+          idx++;
+          continue;
+        }
+
+        // El token es un número: buscamos si le siguen paréntesis de cierre.
+        String sufijo = '';
+        int mira = idx + 1;
+        while (mira < tokens.length && tokens[mira] == ')') {
+          sufijo += ')';
+          mira++;
+        }
+
+        final izquierda = operadorPendiente != null
+            ? '${tokenParaImpresion(operadorPendiente)} '
+            : '';
+
+        operacionDerecha('', '$izquierda$prefijoParentesis$token$sufijo');
         espacioPequeno();
+
+        prefijoParentesis = '';
+        operadorPendiente = null;
+        idx = mira;
       }
     }
 
