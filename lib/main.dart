@@ -419,6 +419,12 @@ class _PrincipalPageState
 
   final ScrollController _historialCalculadoraController =
       ScrollController();
+  
+  // Controladores para desplazar horizontalmente las dos líneas de la
+  // pantalla de la calculadora (historial y línea inferior), para que el
+  // usuario pueda deslizar con el dedo cuando la operación es muy larga.
+  final ScrollController _scrollExpresionCalculadora = ScrollController();
+  final ScrollController _scrollLineaInferiorCalculadora = ScrollController();
 
   final FocusNode _focoCalculadora = FocusNode(
     debugLabel: 'calculadora_sin_entrada_de_texto',
@@ -587,6 +593,8 @@ class _PrincipalPageState
     _celdaTablaController.dispose();
     _historialCalculadoraController.dispose();
     _operacionesController.dispose();
+    _scrollExpresionCalculadora.dispose();
+    _scrollLineaInferiorCalculadora.dispose();
     _focoCalculadora.dispose();
 
     super.dispose();
@@ -1134,6 +1142,20 @@ class _PrincipalPageState
       if (_historialCalculadoraController.hasClients) {
         _historialCalculadoraController.animateTo(
           _historialCalculadoraController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+        );
+      }
+      if (_scrollExpresionCalculadora.hasClients) {
+        _scrollExpresionCalculadora.animateTo(
+          _scrollExpresionCalculadora.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+        );
+      }
+      if (_scrollLineaInferiorCalculadora.hasClients) {
+        _scrollLineaInferiorCalculadora.animateTo(
+          _scrollLineaInferiorCalculadora.position.maxScrollExtent,
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOut,
         );
@@ -3632,39 +3654,76 @@ class _PrincipalPageState
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: const Color(0xFF8E7745), width: 1.5),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(
-            expresion.isEmpty ? 'LISTA PARA CALCULAR' : expresion,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: Color(0xFFB7BBC2),
-              fontSize: 21,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          const SizedBox(height: 6),
-          _resultadoCalculadoraConfirmado
-              ? _montoCalculadora(
-                  valorPantalla,
-                  fontSize: 44,
-                  color: const Color(0xFFF0DCA6),
-                )
-              : Text(
-                  valorPantalla,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.right,
-                  style: const TextStyle(
-                    color: Color(0xFFF0DCA6),
-                    fontSize: 44,
-                    fontWeight: FontWeight.w700,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // Ancho real disponible dentro del contenedor, capturado ANTES
+          // de entrar a los SingleChildScrollView (ahí las restricciones
+          // de ancho pasan a ser infinitas por ser scrolleables).
+          final anchoDisponible = constraints.maxWidth;
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              SizedBox(
+                height: 28,
+                width: double.infinity,
+                child: SingleChildScrollView(
+                  controller: _scrollExpresionCalculadora,
+                  scrollDirection: Axis.horizontal,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minWidth: anchoDisponible),
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: Text(
+                        expresion.isEmpty ? 'LISTA PARA CALCULAR' : expresion,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: const TextStyle(
+                          color: Color(0xFFB7BBC2),
+                          fontSize: 21,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-        ],
+              ),
+              const SizedBox(height: 6),
+              _resultadoCalculadoraConfirmado
+                  ? _montoCalculadora(
+                      valorPantalla,
+                      fontSize: 44,
+                      color: const Color(0xFFF0DCA6),
+                    )
+                  : SizedBox(
+                      height: 56,
+                      width: double.infinity,
+                      child: SingleChildScrollView(
+                        controller: _scrollLineaInferiorCalculadora,
+                        scrollDirection: Axis.horizontal,
+                        child: ConstrainedBox(
+                          constraints:
+                              BoxConstraints(minWidth: anchoDisponible),
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: Text(
+                              valorPantalla,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: const TextStyle(
+                                color: Color(0xFFF0DCA6),
+                                fontSize: 44,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+            ],
+          );
+        },
       ),
     );
   }
