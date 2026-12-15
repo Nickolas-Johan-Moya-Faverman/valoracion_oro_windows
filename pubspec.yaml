@@ -37,6 +37,8 @@ dependencies:
   http: ^1.6.0
   ffi: ^2.1.0
   excel: ^4.0.6
+  path_provider: ^2.1.4
+  image: ^4.2.0
 
 dev_dependencies:
   flutter_test:
@@ -63,10 +65,10 @@ flutter:
   uses-material-design: true
 
   assets:
-    - assets/imageh.jpg
-    - assets/imagev.jpg
-    - assets/app_icon.png
-    - assets/imagevandroid.png
+    - assets/imageh1.png
+    - assets/imagev1.png
+    - assets/app_icon1.png
+    - assets/leyes_mineras.xlsx
 
   # To add assets to your application, add an assets section, like this:
   # assets:
@@ -101,6 +103,7 @@ flutter:
 
 flutter_launcher_icons:
   android: true
-  image_path: "assets/icono_app_android.png"
+  image_path: "assets/app_icon1.png"
   windows:
-    generate: false
+    generate: true
+    image_path: "assets/app_icon1.png"

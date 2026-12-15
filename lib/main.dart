@@ -6,9 +6,11 @@ import 'dart:ffi' hide Size;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:directprint/directprint.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:excel/excel.dart' hide Border, TextSpan;
+import 'package:path_provider/path_provider.dart';
 
 typedef _SetThreadExecutionStateNative = Uint32 Function(Uint32);
 typedef _SetThreadExecutionStateDart = int Function(int);
@@ -201,9 +203,9 @@ class _SplashPageState
             );
           },
           child: Image.asset(
-            widget.mobile
-                ? 'assets/imagevandroid.png'
-                : (isPortrait ? 'assets/imagev.jpg' : 'assets/imageh.jpg'),
+             widget.mobile
+                 ? 'assets/imagev1.png'
+                 : (isPortrait ? 'assets/imagev1.png' : 'assets/imageh1.png'),
             fit: BoxFit.cover,
             width: double.infinity,
             height: double.infinity,
@@ -240,6 +242,47 @@ class OperacionCalculadora {
     required this.valor,
     this.operador,
   });
+}
+
+class _DatosParaGuardarExcelLeyes {
+  final List<String> encabezados;
+  final List<List<String>> filas;
+
+  _DatosParaGuardarExcelLeyes(this.encabezados, this.filas);
+}
+
+List<List<String>> _decodificarLeyesExcelBytes(Uint8List bytes) {
+  final excel = Excel.decodeBytes(bytes);
+  final hoja =
+      excel.tables['Leyes de Oro'] ?? excel.tables[excel.tables.keys.first];
+
+  if (hoja == null || hoja.maxRows == 0) return [];
+
+  return hoja.rows
+      .map(
+        (fila) =>
+            fila.map((celda) => celda?.value?.toString() ?? '').toList(),
+      )
+      .toList();
+}
+
+Uint8List _codificarLeyesExcelBytes(_DatosParaGuardarExcelLeyes datos) {
+  final excel = Excel.createExcel();
+  const nombreHoja = 'Leyes de Oro';
+
+  final hojaActual = excel.getDefaultSheet();
+  if (hojaActual != null && hojaActual != nombreHoja) {
+    excel.rename(hojaActual, nombreHoja);
+  }
+  final hoja = excel[nombreHoja];
+
+  hoja.appendRow(datos.encabezados.map((e) => TextCellValue(e)).toList());
+  for (final fila in datos.filas) {
+    hoja.appendRow(fila.map((valor) => TextCellValue(valor)).toList());
+  }
+
+  final bytes = excel.save();
+  return Uint8List.fromList(bytes ?? []);
 }
 
 class _EstadoCalculadora {
@@ -359,6 +402,98 @@ class _PrincipalPageState
 
   // Modo pensado para registrar una cuenta como una calculadora de mesa.
   bool _modoCalculadora = false;
+  
+  // 0 = tabla de valoración, 1 = calculadora, 2 = registros (Excel).
+  int _vistaIndex = 0;
+
+  // Datos cargados del Excel para la pestaña de registros.
+  List<String> _encabezadosRegistros = [];
+  List<List<String>> _filasRegistros = [];
+  bool _cargandoRegistros = false;
+  int? _filaRegistroEditando;
+  int? _columnaRegistroEditando;
+  final TextEditingController _celdaRegistroController =
+      TextEditingController();
+
+  final TextEditingController _busquedaRegistroController =
+      TextEditingController();
+  int? _filaResaltadaRegistro;
+  final ScrollController _scrollRegistrosVertical = ScrollController();
+  int? _columnaOrdenRegistro;
+  bool _ordenAscendenteRegistro = true;
+  List<GlobalKey> _clavesFilasRegistro = [];
+
+  void _regenerarClavesFilas() {
+    _clavesFilasRegistro =
+        List.generate(_filasRegistros.length, (_) => GlobalKey());
+  }
+
+
+  List<int> get _indicesFilasVisibles {
+    final consulta = _busquedaRegistroController.text.trim().toLowerCase();
+    if (consulta.isEmpty) {
+      return List<int>.generate(_filasRegistros.length, (i) => i);
+    }
+    final resultado = <int>[];
+    for (int i = 0; i < _filasRegistros.length; i++) {
+      final lugar = _filasRegistros[i].isNotEmpty ? _filasRegistros[i][0] : '';
+      if (lugar.toLowerCase().contains(consulta)) {
+        resultado.add(i);
+      }
+    }
+    return resultado;
+  }
+
+  // La última columna del Excel, sin texto de encabezado, trae "P" o "B"
+  // por fila. Esa columna es solo para uso interno: nunca se muestra en la
+  // interfaz, solo se usa para decidir el resaltado permanente.
+  int get _indiceColumnaMarcador {
+    if (_encabezadosRegistros.isEmpty) return -1;
+    return _encabezadosRegistros.last.trim().isEmpty
+        ? _encabezadosRegistros.length - 1
+        : -1;
+  }
+
+  bool _esLugarEspecial(int fila) {
+    final columnaMarcador = _indiceColumnaMarcador;
+    if (columnaMarcador < 0) return false;
+    if (fila < 0 || fila >= _filasRegistros.length) return false;
+    final filaActual = _filasRegistros[fila];
+    if (columnaMarcador >= filaActual.length) return false;
+    return filaActual[columnaMarcador].trim().toUpperCase() == 'P';
+  }
+
+  Future<void> _desplazarHastaFilaRegistro(int indice) async {
+    if (indice < 0 || indice >= _filasRegistros.length) return;
+
+    for (int intento = 0; intento < 8; intento++) {
+      final contexto = indice < _clavesFilasRegistro.length
+          ? _clavesFilasRegistro[indice].currentContext
+          : null;
+
+      if (contexto != null) {
+        await Scrollable.ensureVisible(
+          contexto,
+          duration: const Duration(milliseconds: 250),
+          curve: Curves.easeOut,
+          alignment: 0.1,
+        );
+        return;
+      }
+
+      if (!mounted || !_scrollRegistrosVertical.hasClients) return;
+
+      final total = _filasRegistros.length;
+      final maxExtent = _scrollRegistrosVertical.position.maxScrollExtent;
+      final estimado = total > 0 ? (indice / total) * maxExtent : 0.0;
+
+      _scrollRegistrosVertical.jumpTo(estimado.clamp(0.0, maxExtent));
+
+      // Espera a que el frame construya las filas cercanas a ese punto.
+      await Future.delayed(const Duration(milliseconds: 60));
+      if (!mounted) return;
+    }
+  }
 
   // Operación que se está construyendo actualmente.
   final List<OperacionCalculadora> _operacionesCalculadora = [];
@@ -591,6 +726,9 @@ class _PrincipalPageState
     precioController.dispose();
     adelantoController.dispose();
     _celdaTablaController.dispose();
+    _celdaRegistroController.dispose();
+    _busquedaRegistroController.dispose();
+    _scrollRegistrosVertical.dispose();
     _historialCalculadoraController.dispose();
     _operacionesController.dispose();
     _scrollExpresionCalculadora.dispose();
@@ -609,6 +747,291 @@ class _PrincipalPageState
     return double.tryParse(limpio) ?? 0;
   }
 
+  bool _filaRegistroEstaVacia(List<String> fila) {
+    return fila.every((valor) => valor.trim().isEmpty);
+  }
+
+  Future<File> _obtenerArchivoRegistros() async {
+    final Directory carpetaRegistros;
+
+    if (Platform.isAndroid || Platform.isIOS) {
+      final carpetaDocumentos = await getApplicationDocumentsDirectory();
+      carpetaRegistros = Directory(
+        '${carpetaDocumentos.path}${Platform.pathSeparator}Valoracion de Oro',
+      );
+    } else {
+      final usuario = Platform.environment['USERPROFILE'];
+      final carpetaBase = Directory(
+        usuario == null || usuario.isEmpty
+            ? Directory.current.path
+            : '$usuario${Platform.pathSeparator}Documents',
+      );
+      carpetaRegistros = Directory(
+        '${carpetaBase.path}${Platform.pathSeparator}Valoracion de Oro',
+      );
+    }
+
+    await carpetaRegistros.create(recursive: true);
+
+    final archivo = File(
+      '${carpetaRegistros.path}${Platform.pathSeparator}leyes_mineras.xlsx',
+    );
+
+    // La primera vez que se usa la pestaña en esta computadora, se copia el
+    // catálogo original (empaquetado con la app) a Documentos. De ahí en
+    // adelante se lee y edita SIEMPRE esa copia, para que los cambios del
+    // usuario no se pierdan al actualizar la app.
+    if (!await archivo.exists()) {
+      final bytes = await rootBundle.load('assets/leyes_mineras.xlsx');
+      await archivo.writeAsBytes(
+        bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+        flush: true,
+      );
+    }
+
+    return archivo;
+  }
+
+  Future<void> _cargarRegistros() async {
+    setState(() => _cargandoRegistros = true);
+    try {
+      final archivo = await _obtenerArchivoRegistros();
+
+      if (!await archivo.exists()) {
+        setState(() {
+          _encabezadosRegistros = [];
+          _filasRegistros = [];
+          _cargandoRegistros = false;
+        });
+        return;
+      }
+
+      final bytes = await archivo.readAsBytes();
+      final filasCompletas = await compute(_decodificarLeyesExcelBytes, bytes);
+
+      if (filasCompletas.isEmpty) {
+        setState(() {
+          _encabezadosRegistros = [];
+          _filasRegistros = [];
+          _cargandoRegistros = false;
+        });
+        return;
+      }
+
+      final encabezados = filasCompletas.first;
+      final cantidadFilasOriginales = filasCompletas.length - 1;
+
+      final datos = filasCompletas.skip(1).map((fila) {
+        return List<String>.generate(encabezados.length, (i) {
+          if (i >= fila.length) return '';
+          return fila[i];
+        });
+      }).where((fila) => !_filaRegistroEstaVacia(fila)).toList();
+
+      datos.sort((a, b) {
+        final valorA = a.isNotEmpty ? a[0] : '';
+        final valorB = b.isNotEmpty ? b[0] : '';
+        return valorA.toLowerCase().compareTo(valorB.toLowerCase());
+      });
+
+      setState(() {
+        _encabezadosRegistros = encabezados;
+        _filasRegistros = datos;
+        _cargandoRegistros = false;
+        _columnaOrdenRegistro = 0;
+        _ordenAscendenteRegistro = true;
+        _regenerarClavesFilas();
+      });
+
+      if (datos.length != cantidadFilasOriginales) {
+        await _reescribirArchivoRegistros();
+      }
+    } catch (_) {
+      setState(() => _cargandoRegistros = false);
+    }
+  }
+
+  Future<void> _reescribirArchivoRegistros() async {
+    try {
+      final archivo = await _obtenerArchivoRegistros();
+
+      final bytes = await compute(
+        _codificarLeyesExcelBytes,
+        _DatosParaGuardarExcelLeyes(
+          _encabezadosRegistros,
+          _filasRegistros.where((fila) => !_filaRegistroEstaVacia(fila)).toList(),
+        ),
+      );
+
+      if (bytes.isNotEmpty) {
+        await archivo.writeAsBytes(bytes, flush: true);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _guardarCeldaRegistro(int fila, int columna, String valor) async {
+    if (fila < 0 || fila >= _filasRegistros.length) return;
+
+    setState(() {
+      _filasRegistros[fila][columna] = valor;
+      if (_filaRegistroEstaVacia(_filasRegistros[fila])) {
+        _filasRegistros.removeAt(fila);
+        if (_filaResaltadaRegistro == fila) {
+          _filaResaltadaRegistro = null;
+        }
+        _regenerarClavesFilas();
+      }
+    });
+    await _reescribirArchivoRegistros();
+  }
+
+  Future<void> _agregarFilaRegistro() async {
+    if (_encabezadosRegistros.isEmpty) return;
+
+    late int indiceNuevaFila;
+
+    setState(() {
+      // Nunca se permiten filas vacÃ­as acumuladas en la tabla.
+      _filasRegistros.removeWhere(_filaRegistroEstaVacia);
+      _filasRegistros.add(
+        List<String>.filled(_encabezadosRegistros.length, ''),
+      );
+      indiceNuevaFila = _filasRegistros.length - 1;
+
+      // Al agregar, el orden se rompe con una fila vacía; se limpia el
+      // indicador de columna ordenada para no confundir visualmente.
+      _columnaOrdenRegistro = null;
+      _regenerarClavesFilas();
+    });
+
+    if (!mounted) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await _desplazarHastaFilaRegistro(indiceNuevaFila);
+
+      if (!mounted) return;
+
+      setState(() {
+        _filaResaltadaRegistro = indiceNuevaFila;
+        _filaRegistroEditando = indiceNuevaFila;
+        _columnaRegistroEditando = 0;
+        _celdaRegistroController.text = '';
+        _celdaRegistroController.selection = const TextSelection.collapsed(
+          offset: 0,
+        );
+      });
+    });
+  }
+
+  Future<void> _eliminarFilaRegistro(int fila) async {
+    if (fila < 0 || fila >= _filasRegistros.length) return;
+
+    final datosFila = _filasRegistros[fila];
+    final nombreLugar = datosFila.isNotEmpty && datosFila[0].isNotEmpty
+        ? datosFila[0]
+        : 'este registro';
+
+    final confirmar = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          backgroundColor: const Color(0xFF211712),
+          title: const Text(
+            'Eliminar registro',
+            style: TextStyle(
+              color: Color(0xFFD4AF37),
+              fontWeight: FontWeight.bold,
+              fontSize: 22,
+            ),
+          ),
+          content: Text(
+            '¿Está seguro que desea eliminar "$nombreLugar"? Esta acción no se puede deshacer.',
+            style: const TextStyle(color: Colors.white, fontSize: 19),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text(
+                'CANCELAR',
+                style: TextStyle(color: Colors.white70, fontSize: 18),
+              ),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFB5250C),
+                foregroundColor: Colors.white,
+              ),
+              child: const Text(
+                'ELIMINAR',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmar != true) return;
+    if (!mounted) return;
+
+    setState(() {
+      _filasRegistros.removeAt(fila);
+      if (_filaResaltadaRegistro == fila) {
+        _filaResaltadaRegistro = null;
+      }
+      _regenerarClavesFilas();
+    });
+    await _reescribirArchivoRegistros();
+  }
+
+  void _confirmarEdicionRegistro(String valor) {
+    final fila = _filaRegistroEditando;
+    final columna = _columnaRegistroEditando;
+    if (fila == null || columna == null) return;
+    setState(() {
+      _filaRegistroEditando = null;
+      _columnaRegistroEditando = null;
+    });
+    _guardarCeldaRegistro(fila, columna, valor);
+  }
+
+  void _ordenarPorColumna(int columna) {
+    setState(() {
+      _filasRegistros.removeWhere(_filaRegistroEstaVacia);
+      if (_columnaOrdenRegistro == columna) {
+        _ordenAscendenteRegistro = !_ordenAscendenteRegistro;
+      } else {
+        _columnaOrdenRegistro = columna;
+        _ordenAscendenteRegistro = true;
+      }
+
+      _filasRegistros.sort((a, b) {
+        final valorA = columna < a.length ? a[columna] : '';
+        final valorB = columna < b.length ? b[columna] : '';
+
+        final numeroA = double.tryParse(valorA.replaceAll(',', '.'));
+        final numeroB = double.tryParse(valorB.replaceAll(',', '.'));
+
+        int comparacion;
+        if (numeroA != null && numeroB != null) {
+          comparacion = numeroA.compareTo(numeroB);
+        } else {
+          comparacion = valorA.toLowerCase().compareTo(valorB.toLowerCase());
+        }
+
+        return _ordenAscendenteRegistro ? comparacion : -comparacion;
+      });
+
+      _filaResaltadaRegistro = null;
+      _filaRegistroEditando = null;
+      _columnaRegistroEditando = null;
+      _regenerarClavesFilas();
+    });
+
+    _reescribirArchivoRegistros();
+  }
+
   // Usa los mismos tokens visuales de la línea 1 (números, operadores y
   // paréntesis exactamente como se tecleraron), así el paréntesis SÍ
   // aparece en la base de datos, en vez del historial ya resuelto.
@@ -618,15 +1041,25 @@ class _PrincipalPageState
 
   Future<bool> _guardarRegistroExcel() async {
     try {
-      final usuario = Platform.environment['USERPROFILE'];
-      final carpetaBase = Directory(
-        usuario == null || usuario.isEmpty
-            ? Directory.current.path
-            : '$usuario${Platform.pathSeparator}Documents',
-      );
-      final carpetaRegistros = Directory(
-        '${carpetaBase.path}${Platform.pathSeparator}Valoracion de Oro',
-      );
+      final Directory carpetaRegistros;
+
+      if (Platform.isAndroid || Platform.isIOS) {
+        final carpetaDocumentos = await getApplicationDocumentsDirectory();
+        carpetaRegistros = Directory(
+          '${carpetaDocumentos.path}${Platform.pathSeparator}Valoracion de Oro',
+        );
+      } else {
+        final usuario = Platform.environment['USERPROFILE'];
+        final carpetaBase = Directory(
+          usuario == null || usuario.isEmpty
+              ? Directory.current.path
+              : '$usuario${Platform.pathSeparator}Documents',
+        );
+        carpetaRegistros = Directory(
+          '${carpetaBase.path}${Platform.pathSeparator}Valoracion de Oro',
+        );
+      }
+
       await carpetaRegistros.create(recursive: true);
 
       final archivo = File(
@@ -795,7 +1228,7 @@ class _PrincipalPageState
       }
     });
   }
-
+    
   /// La calculadora usa botones propios. En Windows 11 se cierra también el
   /// panel táctil para que no cubra sus teclas después de usar un TextField.
   void _ocultarTecladoTactil() {
@@ -1912,9 +2345,11 @@ class _PrincipalPageState
           _selectorVistaPrincipal(),
           const SizedBox(height: 16),
           Expanded(
-            child: _modoCalculadora
-                ? _panelCalculadora()
-                : (widget.mobile ? _tablaPanelVertical() : _tablaPanel()),
+            child: _vistaIndex == 1
+                ? _panelRegistros()
+                : _modoCalculadora
+                    ? _panelCalculadora()
+                    : (widget.mobile ? _tablaPanelVertical() : _tablaPanel()),
           ),
         ],
       ),
@@ -1938,10 +2373,14 @@ class _PrincipalPageState
             _selectorVistaPrincipal(),
             const SizedBox(height: 16),
             SizedBox(
-              height: _modoCalculadora ? 690 : 680,
-              child: _modoCalculadora
-                  ? _panelCalculadora()
-                  : _tablaPanelVertical(),
+              height: _vistaIndex == 1
+                  ? 760
+                  : (_modoCalculadora ? 690 : 680),
+              child: _vistaIndex == 1
+                  ? _panelRegistros()
+                  : _modoCalculadora
+                      ? _panelCalculadora()
+                      : _tablaPanelVertical(),
             ),
           ],
         ),
@@ -1956,9 +2395,11 @@ class _PrincipalPageState
           _selectorVistaPrincipal(),
           const SizedBox(height: 16),
           Expanded(
-            child: _modoCalculadora
-                ? _panelCalculadora()
-                : (widget.mobile ? _tablaPanelVertical() : _tablaPanel()),
+            child: _vistaIndex == 1
+                ? _panelRegistros()
+                : _modoCalculadora
+                    ? _panelCalculadora()
+                    : (widget.mobile ? _tablaPanelVertical() : _tablaPanel()),
           ),
         ],
       ),
@@ -1968,52 +2409,65 @@ class _PrincipalPageState
   /// Una sola vista a la vez evita que la calculadora quede apretada al lado
   /// de la tabla, tanto en laptop como en tablet vertical.
   Widget _selectorVistaPrincipal() {
-    return SegmentedButton<bool>(
+    return SegmentedButton<int>(
       segments: [
         ButtonSegment(
-          value: false,
+          value: 0,
           icon: Icon(Icons.table_chart_outlined),
-          label: Text('TABLA DE VALORACI${String.fromCharCode(0x00D3)}N'),
+          label: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text('TABLA', maxLines: 1, softWrap: false),
+          ),
         ),
         ButtonSegment(
-          value: true,
+          value: 1,
+          icon: Icon(Icons.storage_outlined),
+          label: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text('REGISTROS', maxLines: 1, softWrap: false),
+          ),
+        ),
+        ButtonSegment(
+          value: 2,
           icon: Icon(Icons.calculate_outlined),
-          label: Text('CALCULADORA'),
+          label: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text('CALCULADORA', maxLines: 1, softWrap: false),
+          ),
         ),
       ],
-      selected: {_modoCalculadora},
+      selected: {_vistaIndex},
       onSelectionChanged: (seleccion) {
-        // Evita que un TextField de la tabla conserve el foco y active el
-        // teclado táctil de Windows al pasar a la calculadora.
         _ocultarTecladoTactil();
         setState(() {
-          // Desmonta inmediatamente cualquier editor de celda de la tabla.
           _filaEditando = null;
           _columnaEditando = null;
-          _modoCalculadora = seleccion.first;
+          _vistaIndex = seleccion.first;
+          _modoCalculadora = _vistaIndex == 2;
         });
-        if (seleccion.first) {
-          // Windows puede procesar la pérdida de foco después del cambio de
-          // pestaña; se vuelve a ocultar entonces el panel táctil.
+        if (_vistaIndex == 2) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted && _modoCalculadora) {
-              // Mueve el foco a un control no editable de la calculadora.
               _focoCalculadora.requestFocus();
               _ocultarTecladoTactil();
             }
           });
+        } else if (_vistaIndex == 1 && _encabezadosRegistros.isEmpty) {
+          // Solo carga la primera vez; luego se usa el botón "recargar".
+          _cargarRegistros();
         }
       },
       style: ButtonStyle(
         minimumSize: WidgetStatePropertyAll(
-          Size.fromHeight(widget.mobile ? 52 : 68),
+          Size.fromHeight(widget.mobile ? 72 : 90),
         ),
         textStyle: WidgetStatePropertyAll(
           TextStyle(
-            fontSize: widget.mobile ? 13 : 16,
+            fontSize: widget.mobile ? 15 : 20,
             fontWeight: FontWeight.bold,
           ),
         ),
+        iconSize: WidgetStatePropertyAll(widget.mobile ? 24 : 30),
         foregroundColor: const WidgetStatePropertyAll(Color(0xFFD4AF37)),
         backgroundColor: WidgetStateProperty.resolveWith((estados) =>
             estados.contains(WidgetState.selected)
@@ -2021,6 +2475,349 @@ class _PrincipalPageState
                 : const Color(0xFF15100D)),
         side: const WidgetStatePropertyAll(
           BorderSide(color: Color(0xFFD4AF37)),
+        ),
+      ),
+    );
+  }
+
+  Widget _panelRegistros() {
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF15100D),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFD4AF37), width: 1.5),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _tituloPanel('LEYES DE ORO POR LUGAR'),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _busquedaRegistroController,
+                  builder: (context, valor, _) {
+                    return TextField(
+                      controller: _busquedaRegistroController,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                      ),
+                      onChanged: (_) => setState(() {}),
+                      decoration: InputDecoration(
+                        prefixIcon: const Icon(
+                          Icons.search,
+                          color: Color(0xFFD4AF37),
+                        ),
+                        hintText: 'Escriba el lugar que busca...',
+                        hintStyle: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 17,
+                        ),
+                        filled: true,
+                        fillColor: const Color(0xFF211712),
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 14,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(9),
+                        ),
+                        enabledBorder: const OutlineInputBorder(
+                          borderSide: BorderSide(color: Color(0xFFD4AF37)),
+                        ),
+                        suffixIcon: valor.text.isEmpty
+                            ? null
+                            : IconButton(
+                                icon: const Icon(
+                                  Icons.close,
+                                  color: Color(0xFFD4AF37),
+                                ),
+                                onPressed: () {
+                                  _busquedaRegistroController.clear();
+                                  setState(() {});
+                                },
+                              ),
+                      ),
+                    );
+                  },
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _encabezadosRegistros.isEmpty
+                            ? 'Aún no hay datos cargados.'
+                            : '${_indicesFilasVisibles.length} de ${_filasRegistros.length} lugar(es)',
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 15,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Recargar',
+                      onPressed: _cargarRegistros,
+                      icon: const Icon(Icons.refresh, color: Color(0xFFD4AF37)),
+                    ),
+                    const SizedBox(width: 6),
+                    ElevatedButton.icon(
+                      onPressed: _encabezadosRegistros.isEmpty
+                          ? null
+                          : _agregarFilaRegistro,
+                      icon: const Icon(Icons.add, size: 20),
+                      label: const Text('AGREGAR FILA'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFD4AF37),
+                        foregroundColor: Colors.black,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: _cargandoRegistros
+                ? const Center(child: CircularProgressIndicator())
+                : _encabezadosRegistros.isEmpty
+                    ? const Center(
+                        child: Text(
+                          'No hay datos todavía.',
+                          style: TextStyle(color: Colors.white54, fontSize: 17),
+                        ),
+                      )
+                    : _tablaRegistros(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _tablaRegistros() {
+    const double anchoAccion = 44;
+    const double anchoColumnaMinimo = 160;
+    final indiceMarcador = _indiceColumnaMarcador;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final numColumnas = indiceMarcador >= 0
+            ? _encabezadosRegistros.length - 1
+            : _encabezadosRegistros.length;
+        final anchoParaColumnas = constraints.maxWidth - anchoAccion;
+        final anchoCalculado = numColumnas > 0
+            ? anchoParaColumnas / numColumnas
+            : anchoColumnaMinimo;
+        final anchoColumna = anchoCalculado < anchoColumnaMinimo
+            ? anchoColumnaMinimo
+            : anchoCalculado;
+
+        final anchoTotalTabla =
+            (anchoColumna * numColumnas) + anchoAccion;
+
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: anchoTotalTabla < constraints.maxWidth
+                ? constraints.maxWidth
+                : anchoTotalTabla,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  decoration: const BoxDecoration(
+                    color: Color(0xFFD4AF37),
+                    border: Border(
+                      bottom: BorderSide(color: Color(0xFF8A6A1F), width: 1.5),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      ..._encabezadosRegistros.asMap().entries.where(
+                        (entrada) => entrada.key != indiceMarcador,
+                      ).map(
+                        (entrada) {
+                          final indice = entrada.key;
+                          final titulo = entrada.value;
+                          final esColumnaActiva =
+                              _columnaOrdenRegistro == indice;
+
+                          return GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => _ordenarPorColumna(indice),
+                            child: SizedBox(
+                              width: anchoColumna,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 10,
+                                  horizontal: 8,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        titulo,
+                                        style: const TextStyle(
+                                          color: Colors.black,
+                                          fontWeight: FontWeight.w900,
+                                          fontSize: 19,
+                                        ),
+                                      ),
+                                    ),
+                                    if (esColumnaActiva)
+                                      Icon(
+                                        _ordenAscendenteRegistro
+                                            ? Icons.arrow_upward
+                                            : Icons.arrow_downward,
+                                        size: 18,
+                                        color: Colors.black,
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      SizedBox(width: anchoAccion),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: Builder(
+                    builder: (context) {
+                      final indicesVisibles = _indicesFilasVisibles;
+                      return ListView.builder(
+                        controller: _scrollRegistrosVertical,
+                        itemCount: indicesVisibles.length,
+                        itemBuilder: (context, posicion) {
+                          final fila = indicesVisibles[posicion];
+                          final resaltada = _filaResaltadaRegistro == fila;
+                          final esEspecial = _esLugarEspecial(fila);
+                          final clave = fila < _clavesFilasRegistro.length
+                              ? _clavesFilasRegistro[fila]
+                              : null;
+
+                      return GestureDetector(
+                        key: clave,
+                        behavior: HitTestBehavior.translucent,
+                        onTap: () {
+                          setState(() {
+                            _filaResaltadaRegistro =
+                                _filaResaltadaRegistro == fila ? null : fila;
+                          });
+                        },
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: resaltada
+                                ? const Color(0xFFC18B27)
+                                : esEspecial
+                                    ? const Color(0x859A6A16)
+                                    : null,
+                            border: const Border(
+                              bottom: BorderSide(color: Color(0x3DD4AF37)),
+                            ),
+                          ),
+                          child: IntrinsicHeight(
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                for (int col = 0;
+                                    col < _encabezadosRegistros.length;
+                                    col++)
+                                  if (col != indiceMarcador)
+                                    _celdaRegistro(fila, col, anchoColumna),
+                                SizedBox(
+                                  width: anchoAccion,
+                                child: Center(
+                                    child: IconButton(
+                                      tooltip: 'Eliminar fila',
+                                      icon: const Icon(
+                                        Icons.delete_outline,
+                                        color: Color(0xFFD4AF37),
+                                        size: 21,
+                                      ),
+                                      style: IconButton.styleFrom(
+                                        hoverColor: const Color.fromARGB(255, 108, 90, 28),
+                                        highlightColor: const Color.fromARGB(255, 255, 230, 146),
+                                      ),
+                                      onPressed: () =>
+                                          _eliminarFilaRegistro(fila),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _celdaRegistro(int fila, int columna, double ancho) {
+    final editando =
+        _filaRegistroEditando == fila && _columnaRegistroEditando == columna;
+
+    if (editando) {
+      return SizedBox(
+        width: ancho,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+          child: TextField(
+            controller: _celdaRegistroController,
+            autofocus: true,
+            maxLines: null,
+            style: const TextStyle(color: Colors.white, fontSize: 19),
+            decoration: const InputDecoration(
+              isDense: true,
+              contentPadding:
+                  EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              border: OutlineInputBorder(),
+            ),
+            onSubmitted: _confirmarEdicionRegistro,
+            onTapOutside: (_) =>
+                _confirmarEdicionRegistro(_celdaRegistroController.text),
+          ),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onDoubleTap: () {
+        setState(() {
+          _filaRegistroEditando = fila;
+          _columnaRegistroEditando = columna;
+          _celdaRegistroController.text = _filasRegistros[fila][columna];
+          _celdaRegistroController.selection = TextSelection(
+            baseOffset: 0,
+            extentOffset: _celdaRegistroController.text.length,
+          );
+        });
+      },
+      child: SizedBox(
+        width: ancho,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          child: Text(
+            _filasRegistros[fila][columna],
+            style: const TextStyle(color: Colors.white, fontSize: 19),
+            softWrap: true,
+          ),
         ),
       ),
     );
@@ -4613,7 +5410,6 @@ class _PrincipalPageState
     if (!mounted) return;
 
     if (resultado == 'OK') {
-      await _guardarRegistroExcel();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('✓ Recibo enviado directamente a la Epson',
